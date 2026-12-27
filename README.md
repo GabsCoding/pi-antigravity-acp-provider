@@ -13,6 +13,53 @@ A [Pi](https://github.com/earendil-works/pi) provider for **Google Antigravity**
 - **Lossless mid-session context continuity** — a conversation-first `180,000`-byte ACP prompt budget bounds the outgoing payload while keeping Pi's own transcript 100% lossless, using best-effort `0o600` indexed Markdown spillover files when prompt budget allows, without mutating or auto-compacting Pi's transcript.
 - **Full-delegation coordinator isolation** — isolated `--gemini-dir` profile, provisioned `settings.json`, restricted MCP tool projection, and suppressed permission-skip flags.
 
+## Architecture
+
+High-level view of the current `main-gentle-shell` ACP architecture:
+
+```mermaid
+flowchart LR
+  subgraph host["Gentle Shell & Pi"]
+    userPi["Gentle Shell / Pi (ODD, profiles, subagents, Engram, CodeGraph, RDD)"]
+    extension["Pi Extension (extensions/index.ts — profile sync & tool hooks)"]
+  end
+
+  subgraph provider["ACP Provider Core"]
+    config["Config Store (src/config.ts — orchestratorMode, nativeCliPath)"]
+    runtime["ACP Runtime (src/runtime.ts — bindings, profiles, cleanup)"]
+    context["Context Budgeter (src/stream/context.ts — 180 KB, newest-first, 4 KB anchor)"]
+    spill["Context Spillover (src/stream/context-spill.ts — 0o600 indexed history)"]
+  end
+
+  subgraph mcp["Split MCP Bridge"]
+    piBridge["pi-bridge (Eager <= 48 KB) — src/mcp/bridge.ts: core, subagent, CodeGraph, Engram"]
+    piExt["pi-ext (Lazy on-demand) — src/mcp/bridge.ts: overflow & external MCP tools"]
+  end
+
+  subgraph acp["Antigravity ACP"]
+    connection["ACP Connection (src/acp/connection.ts — JSON-RPC & eagerMcpServers)"]
+    agyCli["Antigravity CLI (Gemini Neon via official ACP & isolated --gemini-dir)"]
+  end
+
+  userPi -->|"Routes turns and active Pi tools"| extension
+  extension -.->|"Reads mode and native CLI path"| config
+  extension -->|"Streams prompts with profile policy"| runtime
+  runtime -->|"Builds 180 KB conversation-first prompt"| context
+  context -->|"Spills full older history when compacted"| spill
+  runtime -->|"Starts eager core tool server"| piBridge
+  runtime -.->|"Starts lazy overflow tool server"| piExt
+  runtime -->|"Sends prompt and eagerMcpServers list"| connection
+  connection -->|"Streams official ACP JSON-RPC messages"| agyCli
+  agyCli -->|"Calls eager Pi and subagent tools"| piBridge
+  agyCli -.->|"Loads overflow tools on demand"| piExt
+  piBridge -->|"Executes authorized tools inside Pi"| userPi
+```
+
+- **Host:** Gentle Shell and Pi route turns and active tools through the Pi extension.
+- **ACP Provider Core:** config drives the runtime, which builds the bounded `180 KB` prompt with optional `0o600` spillover.
+- **Split MCP Bridge:** eager `pi-bridge` tools stay within `48 KB`; overflow and external MCP tools load lazily from `pi-ext`.
+- **Antigravity ACP:** the connection streams JSON-RPC to the official Antigravity CLI with isolated `--gemini-dir` profiles.
+
 ## Quick Start (Gentle Shell: Terminal & GPUI)
 
 1. **Install and log in with the unmodified official `agy` CLI.** Tested baseline: `agy 1.6.4`. Use the official CLI login; this provider does not extract credentials or modify the binary.
@@ -253,6 +300,16 @@ Managed runtime installs default to `automatic` updates; see [Runtime Updates](d
 This provider is intended for personal use with the unmodified official `agy` CLI or official standalone ACP runtime and official login. It supports official ACP/MCP usage, rules, and `settings.json` customization. It does not extract OAuth tokens, call private endpoints, act as an OpenAI-compatible or raw model proxy, use `enabledTools: []` to repurpose Antigravity as a raw model backend, or support account sharing or reselling. `auto` and `organic` are the recommended everyday defaults; use `full-delegation` only when coordinator isolation is needed, understanding that Pi still directs orchestration.
 
 Read [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) for the full Section 6 notice. This summary is not legal advice; review the [Google Antigravity Additional Terms](https://antigravity.google/terms/) and re-check them when `agy` or the operating mode changes.
+
+### Antigravity Terms (Section 6(b)) Risk Overview
+
+> **Informational only, not legal advice.** Google owns the final interpretation of the [Google Antigravity Additional Terms](https://antigravity.google/terms/). Percentage ranges below are **heuristic estimates of relative Clause 6(b) exposure**, not official Google enforcement statistics.
+
+| Mode / Pattern | Estimated Clause 6(b) Risk | Why & Safeguards |
+| --- | --- | --- |
+| `organic` / `auto` (organic profile) | **Low (`~10–20%` est.)** | Runs unmodified official `agy acp` with official CLI login and personal account, keeping Antigravity in its native agent role and tools. |
+| `full-delegation` | **Moderate (`~30–45%` est.)** | Uses only official mechanisms (`--gemini-dir`, `settings.json`, MCP `pi-bridge`/`pi-ext`) with no binary patches or OAuth extraction, but strong host-driven orchestration leaves residual Clause 6(b) interpretation risk. |
+| `enabledTools: []`, raw/OpenAI proxies, OAuth extraction, or binary patches *(not supported)* | **Critical (`~85–100%` est. — Prohibited)** | Directly matches Clause 6(b) raw model proxy or runtime-bypass patterns; never configure or expose this fork that way. |
 
 ## Compatibility
 
