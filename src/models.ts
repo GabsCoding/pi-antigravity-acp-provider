@@ -92,6 +92,36 @@ export const FALLBACK_MODELS: readonly Model<typeof API_ID>[] = [
 	}),
 ];
 
+/** Offline/startup catalog for the native `antigravity-acp-cli` backend, mirroring
+ * the `agy models` inventory of agy 1.6.3 projected exactly as live ACP discovery
+ * is (grouped Gemini tiers, fixed Orchestrators, ungrouped Claude IDs). Live
+ * discovery replaces this list authoritatively once the CLI answers. */
+export const NATIVE_FALLBACK_MODELS: readonly Model<typeof API_ID>[] = projectModels([
+	{ modelId: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+	{ modelId: "gemini-4-neon-xhigh", name: "Gemini Neon (XHigh)" },
+	{ modelId: "gemini-4-neon-medium", name: "Gemini Neon (Medium)" },
+	{ modelId: "gemini-4-neon-low", name: "Gemini Neon (Low)" },
+	{ modelId: "gemini-4-carbon-medium", name: "Gemini Carbon (Medium)" },
+	{ modelId: "gemini-4-carbon-high", name: "Gemini Carbon (High)" },
+	{ modelId: "gemini-4-carbon-low", name: "Gemini Carbon (Low)" },
+	{ modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
+	{ modelId: "gemini-helium-xhigh", name: "Gemini Helium (XHigh)" },
+	{ modelId: "gemini-helium-medium", name: "Gemini Helium (Medium)" },
+	{ modelId: "gemini-helium-low", name: "Gemini Helium (Low)" },
+	{ modelId: "gemini-4-hydrogen-high", name: "Gemini Hydrogen (High)" },
+	{ modelId: "gemini-4-hydrogen-xhigh", name: "Gemini Hydrogen (XHigh)" },
+	{ modelId: "gemini-4-hydrogen-medium", name: "Gemini Hydrogen (Medium)" },
+	{ modelId: "gemini-4-hydrogen-low", name: "Gemini Hydrogen (Low)" },
+	{ modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+	{ modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+	{ modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+	{ modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+	{ modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+	{ modelId: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)" },
+	{ modelId: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)" },
+	{ modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+]);
+
 /** Collapse Antigravity's effort-qualified ACP IDs into one Pi model. The
  * exact server IDs live in thinkingLevelMap, allowing Shift+Tab to select the
  * corresponding low/medium/high variant without cluttering /model. */

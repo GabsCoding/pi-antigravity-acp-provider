@@ -124,12 +124,13 @@ for await (const line of rl) {
 			id,
 			result: {
 				protocolVersion: 1,
-				agentInfo: { name: "fake-gemini", version: "1.0.0" },
+				agentInfo: { name: "fake-gemini", version: scenario === "modern-meta" ? "1.5.26" : "1.0.0" },
 				authMethods: [
 					{ id: "oauth-personal", name: "Log in with Google" },
 					{ id: "api", name: "Gemini API key", _meta: { "api-key": { provider: "google" } } },
 				],
 				agentCapabilities: {
+					...(scenario === "modern-meta" ? { _meta: { antigravity: { systemPrompt: { append: true } } } } : {}),
 					loadSession: true,
 					promptCapabilities: { image: true, embeddedContext: true },
 					...(scenario === "native-cli" || scenario === "no-mcp-capabilities" ? {} : {
@@ -188,6 +189,12 @@ for await (const line of rl) {
 		}
 		send({ jsonrpc: "2.0", id, result: {} });
 	} else if (method === "session/new") {
+		if (scenario === "early-mode") {
+			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "early",
+				update: { sessionUpdate: "current_mode_update", currentModeId: "default" } } });
+			send({ jsonrpc: "2.0", id, result: { sessionId: "early" } });
+			continue;
+		}
 		if (scenario === "session-timeout") continue;
 		if (scenario === "internal-error") {
 			send({
@@ -286,7 +293,7 @@ for await (const line of rl) {
 			continue;
 		}
 		if (scenario !== "legacy-mode-contradiction") mode = params.modeId;
-		if (process.env.FAKE_AGENT_EMIT_MODE_UPDATES === "1" || scenario === "legacy-mode-contradiction") {
+		if (scenario !== "silent-mode") {
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
 				update: { sessionUpdate: "current_mode_update", currentModeId: mode } } });
 		}
@@ -385,7 +392,7 @@ for await (const line of rl) {
 			} });
 			continue;
 		}
-		if (text === "emit tool activity") {
+		if (params.prompt.at(-1)?.text === "emit tool activity") {
 			notify({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Reasoning" } });
 			notify({
 				sessionUpdate: "plan",

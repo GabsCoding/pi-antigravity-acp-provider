@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { FALLBACK_MODELS, projectModels, resolveAcpModelId, restoreModels, splitEffortSuffix } from "../src/models.js";
 import { createAntigravityProvider } from "../src/provider.js";
+import { AntigravityRuntime } from "../src/runtime.js";
 
 describe("projectModels", () => {
 	it("publishes a 450K context window for fallback and discovered models", () => {
@@ -99,6 +100,41 @@ describe("projectModels", () => {
 		const models = projectModels([{ modelId: "gemini-unknown", name: "Gemini Unknown" }]);
 		expect(models[0]?.reasoning).toBe(false);
 		expect(models[0]?.thinkingLevelMap).toBeUndefined();
+	});
+
+	it("keeps the standalone fallback and persisted offline restore separate from the native 1.6.3 catalog", async () => {
+		vi.stubEnv("AGY_ACP_CLI", undefined);
+		const runtime = new AntigravityRuntime(() => { throw new Error("offline test must not spawn ACP"); });
+		try {
+			const { provider } = createAntigravityProvider(runtime, {});
+			expect(provider.id).toBe("antigravity-acp");
+			expect(provider.getModels()).toEqual(FALLBACK_MODELS);
+			expect(FALLBACK_MODELS.map((model) => model.id)).toEqual([
+				"gemini-3.8-flash",
+				"gemini-4-hydrogen",
+				"gemini-4-argon",
+				"gemini-4-neon",
+				"gemini-4-carbon",
+				"gemini-3.7-flash",
+				"gemini-3.6-flash",
+				"gemini-3.1-pro",
+			]);
+
+			const publish = vi.fn(async ({ update }: { update?: () => void }) => {
+				update?.();
+				return true;
+			});
+			await provider.refreshModels!({
+				allowNetwork: false,
+				signal: new AbortController().signal,
+				stored: { models: FALLBACK_MODELS.filter((model) => model.id === "gemini-4-argon") },
+				publish,
+			});
+			expect(provider.getModels().map((model) => model.id)).toEqual(["gemini-4-argon"]);
+		} finally {
+			await runtime.close();
+			vi.unstubAllEnvs();
+		}
 	});
 
 	it("registers separate Google-account and API-key login methods", async () => {

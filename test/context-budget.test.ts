@@ -1,7 +1,11 @@
 import type { AssistantMessage, Context, ToolResultMessage } from "@earendil-works/pi-ai";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { buildPromptParts, neutralizeSlashCommands } from "../src/stream/context.js";
+import { writeContextSpillFile } from "../src/stream/context-spill.js";
 import { usageFromPrompt } from "../src/stream/usage.js";
 
 const LIMIT = 180_000;
@@ -48,6 +52,26 @@ describe("bounded context reconstruction", () => {
 			{ type: "text", text: expect.stringMatching(/^\n\n---\n\nContinue[\s\S]*# Current Pi user request$/u) },
 			{ type: "text", text: "ACTIVE_REQUEST" }, IMAGE,
 		]);
+	});
+
+	it("does not trim an active tool result to make room for the optional tool reference", () => {
+		const body = `RESULT_START${"x".repeat(5_000)}RESULT_END`;
+		const ref = `# Pi bridged MCP tool parameters\n${"s".repeat(4_000)}`;
+		const context = toolContext(body);
+		context.messages[0] = { role: "user", content: "r".repeat(173_000), timestamp: 1 };
+
+		const baseline = buildPromptParts(context, true).prompt;
+		expect(resourceText(baseline[0])).toContain(body);
+
+		const tight = buildPromptParts(context, true, undefined, undefined, ref).prompt;
+		expect(resourceText(tight[0])).toBe(resourceText(baseline[0]));
+		expect(tight.slice(1)).toEqual(baseline.slice(1));
+
+		context.messages[0] = { role: "user", content: "Continue with that result", timestamp: 1 };
+		const roomy = buildPromptParts(context, true, undefined, undefined, ref).prompt;
+		expect(resourceText(roomy[0])).toContain(ref);
+		expect(resourceText(roomy[0])).toContain(body);
+		expect(promptBytes(roomy)).toBeLessThanOrEqual(LIMIT);
 	});
 
 	it("budgets history after reserving every byte of the Pi transcript instructions", () => {
@@ -252,6 +276,274 @@ describe("bounded context reconstruction", () => {
 	});
 });
 
+describe("conversation-first history budgeting", () => {
+	function dialogueOverflowContext(): Context {
+		const messages: Context["messages"] = [];
+		for (let index = 0; index < 8; index++) {
+			messages.push({ role: "user", content: `DIALOGUE_USER_${index}_${"u".repeat(30_000)}`, timestamp: index * 2 });
+			messages.push(assistant([{ type: "text", text: `DIALOGUE_ASSISTANT_${index}_${"a".repeat(30_000)}` }]));
+		}
+		messages.push({ role: "user", content: "DIALOGUE_CURRENT_REQUEST", timestamp: 99 });
+		return { messages };
+	}
+
+	function bulkyToolHistoryContext(): Context {
+		const messages: Context["messages"] = [];
+		for (let index = 0; index < 10; index++) {
+			messages.push({ role: "user", content: `USER_TURN_${index}_${"u".repeat(200)}`, timestamp: index * 4 });
+			messages.push(assistant([
+				{ type: "text", text: `ASSISTANT_TURN_${index}_${"a".repeat(200)}` },
+				{ type: "toolCall", id: `call-${index}`, name: "read", arguments: { payload: `CALL_${index}_${"C".repeat(2_000)}` } },
+			]));
+			messages.push(result(`TOOL_RESULT_${index}_${"T".repeat(17_950)}_TOOL_END_${index}`, `call-${index}`, "read"));
+		}
+		messages.push(assistant([{ type: "text", text: "WRAP_UP_SUMMARY" }]));
+		messages.push({ role: "user", content: "CURRENT_REQUEST", timestamp: 99 });
+		return { messages };
+	}
+
+	it("compacts bulky older tool payloads first so every User and Assistant turn survives", () => {
+		let spillDoc: string | undefined;
+		const { prompt } = buildPromptParts(bulkyToolHistoryContext(), true, undefined, undefined, undefined, {
+			writeSpillover: (content) => { spillDoc = content; return "/tmp/spill/full-history.md"; },
+		});
+		const text = resourceText(prompt[0]);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		for (let index = 0; index < 10; index++) {
+			expect(text).toContain(`USER_TURN_${index}_${"u".repeat(200)}`);
+			expect(text).toContain(`ASSISTANT_TURN_${index}_${"a".repeat(200)}`);
+			expect(text).toContain(`[tool call read id=call-${index}]`);
+			expect(text).toContain(`## Tool result (read id=call-${index})`);
+		}
+		expect(text).toContain("WRAP_UP_SUMMARY");
+		expect(text).not.toContain("T".repeat(1_000));
+		expect(text).toContain("TOOL_RESULT_0_");
+		expect(text).toContain("_TOOL_END_0");
+		expect(text).toContain("bytes from older tool output");
+		expect(text).toContain("Full uncompacted older history (indexed with line numbers) is saved at: /tmp/spill/full-history.md.");
+		expect(spillDoc).toContain("# Index");
+		expect(spillDoc).toContain("T".repeat(17_950));
+		expect(spillDoc).toContain("C".repeat(2_000));
+		for (let index = 0; index < 10; index++) expect(spillDoc).toContain(`USER_TURN_${index}_`);
+	});
+
+	it("keeps a head anchor, newest turns, and an omission marker under pure dialogue overflow", () => {
+		let spillDoc: string | undefined;
+		const withoutSpill = buildPromptParts(dialogueOverflowContext(), true);
+		const plainText = resourceText(withoutSpill.prompt[0]);
+		expect(promptBytes(withoutSpill.prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(plainText).toContain("[truncated older context]");
+		expect(plainText).toContain("DIALOGUE_USER_0_");
+		expect(plainText).toContain("DIALOGUE_ASSISTANT_7_");
+		expect(plainText).not.toContain("DIALOGUE_USER_3_");
+		expect(plainText).toMatch(/\[\.\.\. \d+ earlier entries omitted \.\.\.\]/u);
+		expect(plainText).not.toContain("see spillover file");
+
+		const withSpill = buildPromptParts(dialogueOverflowContext(), true, undefined, undefined, undefined, {
+			writeSpillover: (content) => { spillDoc = content; return "/tmp/spill/dialogue.md"; },
+		});
+		const spillText = resourceText(withSpill.prompt[0]);
+		expect(promptBytes(withSpill.prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(spillText).toContain("Full uncompacted older history (indexed with line numbers) is saved at: /tmp/spill/dialogue.md.");
+		expect(spillText).toMatch(/\[\.\.\. \d+ earlier entries omitted; see spillover file if available \.\.\.\]/u);
+		expect(spillText).toContain("DIALOGUE_USER_0_");
+		expect(spillText).toContain("DIALOGUE_ASSISTANT_7_");
+		expect(spillText).not.toContain("DIALOGUE_USER_3_");
+		expect(spillDoc).toContain("DIALOGUE_USER_3_");
+		expect(spillDoc).toContain("DIALOGUE_ASSISTANT_4_");
+		expect(spillDoc).toContain("# Index");
+	});
+
+	it("indexes every spilled older entry with exact 1-based line ranges", () => {
+		const context: Context = { messages: [
+			{ role: "user", content: "LINE_RANGE_USER_GOAL", timestamp: 1 },
+			assistant([
+				{ type: "text", text: "LINE_RANGE_ASSISTANT_TEXT" },
+				{ type: "toolCall", id: "range-1", name: "read", arguments: { data: "A".repeat(5_000) } },
+			]),
+			result(`LINE_RANGE_RESULT_HEAD${"R".repeat(200_000)}LINE_RANGE_RESULT_END`, "range-1", "read"),
+			assistant([{ type: "text", text: "LINE_RANGE_WRAP_UP" }]),
+			{ role: "user", content: "LINE_RANGE_CURRENT_REQUEST", timestamp: 99 },
+		] };
+		let doc: string | undefined;
+		const { prompt } = buildPromptParts(context, true, undefined, undefined, undefined, {
+			writeSpillover: (content) => { doc = content; return "/tmp/spill/indexed.md"; },
+		});
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(doc).toBeDefined();
+		const lines = doc!.split("\n");
+		expect(lines).toContain("# Index");
+		const indexLines = lines.filter((line) => /^\d+\. .+ — L\d+-L\d+$/u.test(line));
+		expect(indexLines.length).toBeGreaterThanOrEqual(4);
+		let previousEnd = 0;
+		for (const line of indexLines) {
+			const match = /^(\d+)\. (.+) — L(\d+)-L(\d+)$/u.exec(line)!;
+			const [, , label, startText, endText] = match;
+			const start = Number(startText);
+			const end = Number(endText);
+			expect(start).toBeGreaterThan(previousEnd);
+			expect(end).toBeGreaterThanOrEqual(start);
+			const slice = lines.slice(start - 1, end);
+			expect(slice[0]).toBe(label);
+			expect(slice.at(-1)).toMatch(/^`+$/u);
+			previousEnd = end;
+		}
+		const resultIndex = indexLines.find((line) => line.includes("## Tool result (read id=range-1"))!;
+		const resultRange = /L(\d+)-L(\d+)$/u.exec(resultIndex)!;
+		const resultSlice = lines.slice(Number(resultRange[1]) - 1, Number(resultRange[2])).join("\n");
+		expect(resultSlice).toContain("R".repeat(200_000));
+		expect(resultSlice).toContain("LINE_RANGE_RESULT_END");
+		const callIndex = indexLines.find((line) => line.includes("[tool call read id=range-1]"))!;
+		const callRange = /L(\d+)-L(\d+)$/u.exec(callIndex)!;
+		const callSlice = lines.slice(Number(callRange[1]) - 1, Number(callRange[2])).join("\n");
+		expect(callSlice).toContain("A".repeat(5_000));
+	});
+
+	it("degrades gracefully when the spillover writer throws or returns undefined", () => {
+		let calls = 0;
+		const throwing = buildPromptParts(dialogueOverflowContext(), true, undefined, undefined, undefined, {
+			writeSpillover: () => { calls += 1; throw new Error("disk full"); },
+		});
+		expect(calls).toBe(1);
+		expect(promptBytes(throwing.prompt)).toBeLessThanOrEqual(LIMIT);
+		const throwingText = resourceText(throwing.prompt[0]);
+		expect(throwingText).toContain("DIALOGUE_USER_0_");
+		expect(throwingText).toContain("DIALOGUE_ASSISTANT_7_");
+		expect(throwingText).not.toContain("Full uncompacted older history");
+		expect(throwingText).not.toContain("see spillover file");
+
+		calls = 0;
+		const missing = buildPromptParts(dialogueOverflowContext(), true, undefined, undefined, undefined, {
+			writeSpillover: () => { calls += 1; return undefined; },
+		});
+		expect(calls).toBe(1);
+		expect(promptBytes(missing.prompt)).toBeLessThanOrEqual(LIMIT);
+		const missingText = resourceText(missing.prompt[0]);
+		expect(missingText).toContain("DIALOGUE_USER_0_");
+		expect(missingText).not.toContain("Full uncompacted older history");
+	});
+
+	it("never splits surrogate pairs in head anchors or compacted tool excerpts", () => {
+		const context: Context = { messages: [
+			{ role: "user", content: "😀".repeat(60_000) + "HEAD_END", timestamp: 1 },
+			assistant([{ type: "text", text: "😀".repeat(20_000) + "ASSISTANT_END" }]),
+			assistant([{ type: "toolCall", id: "emoji-call", name: "read", arguments: { text: "😀".repeat(20_000) } }]),
+			result("😀".repeat(60_000) + "TAIL_END", "emoji-call", "read"),
+			assistant([{ type: "text", text: "WRAP" }]),
+			{ role: "user", content: "EMOJI_CURRENT", timestamp: 99 },
+		] };
+		let doc: string | undefined;
+		const { prompt } = buildPromptParts(context, true, undefined, undefined, undefined, {
+			writeSpillover: (content) => { doc = content; return "/tmp/spill/emoji.md"; },
+		});
+		const text = resourceText(prompt[0]);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(text).not.toMatch(/[\uD800-\uDFFF]/u);
+		expect(text).toContain("TAIL_END");
+		expect(text).toContain("ASSISTANT_END");
+		expect(doc).toBeDefined();
+		expect(doc!).not.toMatch(/[\uD800-\uDFFF]/u);
+		expect(doc).toContain("HEAD_END");
+	});
+
+	it("does not call the spillover writer when the history fits", () => {
+		let calls = 0;
+		const { prompt } = buildPromptParts(
+			{ messages: [{ role: "user", content: "SMALL_REQUEST", timestamp: 1 }] },
+			true,
+			undefined,
+			undefined,
+			undefined,
+			{ writeSpillover: () => { calls += 1; return "/tmp/spill/never.md"; } },
+		);
+		expect(calls).toBe(0);
+		expect(prompt.some((block) => block.type === "text" && block.text.includes("SMALL_REQUEST"))).toBe(true);
+	});
+
+	it("does not write spillover when the minimum notice cannot fit in the tight remaining budget", () => {
+		const context = toolContext("first");
+		context.messages.unshift({ role: "user", content: "OLD_CANARY" + "o".repeat(40_000), timestamp: 0 });
+		context.messages[2] = assistant([
+			{ type: "toolCall", id: "call-1", name: "read", arguments: {} },
+			{ type: "toolCall", id: "call-2", name: "write", arguments: {} },
+		]);
+		context.messages.push(result("x".repeat(210_000) + "SECOND_TAIL", "call-2", "write"));
+		let calls = 0;
+		const { prompt } = buildPromptParts(context, true, undefined, undefined, undefined, {
+			writeSpillover: () => { calls += 1; return "/tmp/spill/too-tight.md"; },
+		});
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(calls).toBe(0);
+	});
+
+	it("omits an unfittable spillover notice and its marker reference without exceeding the limit", () => {
+		let doc: string | undefined;
+		const overlyLongPath = "/tmp/spill/" + "p".repeat(200_000) + ".md";
+		const { prompt } = buildPromptParts(dialogueOverflowContext(), true, undefined, undefined, undefined, {
+			writeSpillover: (content) => { doc = content; return overlyLongPath; },
+		});
+		const text = resourceText(prompt[0]);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(doc).toBeDefined();
+		expect(text).not.toContain("Full uncompacted older history");
+		expect(text).not.toContain(overlyLongPath);
+		expect(text).not.toContain("see spillover file");
+		expect(text).toMatch(/\[\.\.\. \d+ earlier entries omitted \.\.\.\]/u);
+	});
+
+	it("indexes newline-heavy spillover entries without spreading huge line arrays", () => {
+		const body = "NL_START" + "\n".repeat(200_000) + "NL_END";
+		const context: Context = { messages: [
+			{ role: "user", content: body, timestamp: 1 },
+			assistant([{ type: "text", text: "NL_WRAP" }]),
+			{ role: "user", content: "NL_CURRENT_REQUEST", timestamp: 99 },
+		] };
+		let doc: string | undefined;
+		const { prompt } = buildPromptParts(context, true, undefined, undefined, undefined, {
+			writeSpillover: (content) => { doc = content; return "/tmp/spill/newlines.md"; },
+		});
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(doc).toBeDefined();
+		const indexLine = doc!.split("\n").find((line) => line.includes("## User"));
+		expect(indexLine).toBeDefined();
+		const match = /^1\. ## User — L(\d+)-L(\d+)$/u.exec(indexLine!)!;
+		expect(match).toBeTruthy();
+		const start = Number(match[1]);
+		const end = Number(match[2]);
+		expect(start).toBe(5);
+		expect(end - start + 1).toBe(200_004);
+	});
+});
+
+describe("context spillover files", () => {
+	it("protects the freshly written target and ignores unrelated markdown files while pruning", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-spill-prune-"));
+		try {
+			const future = new Date(Date.now() + 60 * 60_000);
+			for (let index = 0; index < 65; index++) {
+				const file = path.join(dir, `${index.toString(16).padStart(32, "0")}.md`);
+				fs.writeFileSync(file, `future-${index}`);
+				fs.utimesSync(file, future, future);
+			}
+			const notes = path.join(dir, "notes.md");
+			fs.writeFileSync(notes, "keep me");
+			fs.utimesSync(notes, future, future);
+
+			const target = writeContextSpillFile("target-session", "TARGET_CONTENT", dir);
+			expect(path.basename(target)).toMatch(/^[0-9a-f]{32}\.md$/u);
+			expect(fs.existsSync(target)).toBe(true);
+			expect(fs.readFileSync(target, "utf8")).toBe("TARGET_CONTENT");
+			expect(fs.existsSync(notes)).toBe(true);
+			expect(fs.readFileSync(notes, "utf8")).toBe("keep me");
+			const spillFiles = fs.readdirSync(dir).filter((name) => /^[0-9a-f]{32}\.md$/u.test(name));
+			expect(spillFiles).toHaveLength(64);
+			expect(spillFiles).toContain(path.basename(target));
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("slash command neutralization", () => {
 	const ZWSP = "\u200B";
 	const texts = (prompt: ReturnType<typeof buildPromptParts>["prompt"]) =>
@@ -308,5 +600,37 @@ describe("slash command neutralization", () => {
 	it("neutralizes an unseen request on a warm session", () => {
 		const context: Context = { messages: [{ role: "user", content: "/logout", timestamp: 1 }] };
 		expect(buildPromptParts(context, false, 0).prompt).toEqual([{ type: "text", text: `${ZWSP}/logout` }]);
+	});
+
+	it("includes optional tool parameter reference on fresh turns only when budget allows", () => {
+		const ref = "# Pi bridged MCP tool parameters\n- pi_edit: {path: string, edits: {oldText: string, newText: string}[]}";
+		const fresh = buildPromptParts(
+			{ systemPrompt: "RULES", messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			true,
+			undefined,
+			undefined,
+			ref,
+		);
+		expect(resourceText(fresh.prompt[0])).toContain(ref);
+
+		const warm = buildPromptParts(
+			{ systemPrompt: "RULES", messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			false,
+			0,
+			undefined,
+			ref,
+		);
+		expect(warm.prompt).toEqual([{ type: "text", text: "hi" }]);
+
+		// Does not fail when the request already uses the entire budget.
+		const fullRequest = "r".repeat(LIMIT);
+		const tight = buildPromptParts(
+			{ messages: [{ role: "user", content: fullRequest, timestamp: 1 }] },
+			true,
+			undefined,
+			undefined,
+			ref,
+		);
+		expect(tight.prompt).toEqual([{ type: "text", text: fullRequest }]);
 	});
 });

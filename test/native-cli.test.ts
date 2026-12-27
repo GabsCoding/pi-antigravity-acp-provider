@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ModelsPublication } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +10,7 @@ import { registerAntigravityAcp } from "../extensions/index.js";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { NATIVE_AUTH_GUIDANCE, NATIVE_PROVIDER_ID } from "../src/acp/native-cli.js";
 import { createAntigravityProvider } from "../src/provider.js";
-import { projectModels } from "../src/models.js";
+import { projectModels, resolveAcpModelId } from "../src/models.js";
 import { AntigravityRuntime } from "../src/runtime.js";
 import { runSetupWizard } from "../src/wizard.js";
 
@@ -26,7 +27,12 @@ beforeEach(() => {
 	callsFile = path.join(root, "calls.jsonl");
 	argvFile = path.join(root, "argv.jsonl");
 	vi.stubEnv("PI_CODING_AGENT_DIR", path.join(root, "pi"));
+	vi.stubEnv("HOME", root);
 	vi.stubEnv("GEMINI_HOME", path.join(root, "cli-home"));
+	vi.stubEnv("GENTLE_PI_CONFIG_HOME", path.join(root, "gentle-ai-config"));
+	vi.stubEnv("GENTLE_SHELL_CONFIG_HOME", path.join(root, "gentle-shell-config"));
+	vi.stubEnv("GENTLE_PI_ORCHESTRATOR_MODE", undefined);
+	vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
 	vi.stubEnv("AGY_ACP_FORCE_FILE_STORAGE", undefined);
 	vi.stubEnv("FAKE_AGENT_LOG_FILE", callsFile);
 	vi.stubEnv("FAKE_AGENT_MODE_IDS", "default,accept-edits,auto,plan");
@@ -60,6 +66,170 @@ import(${JSON.stringify(fixture)});
 function records(file: string) {
 	return fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 }
+
+// Verbatim `agy models` inventory reported by agy 1.6.3.
+const AGY_1_6_3_INVENTORY = [
+	{ modelId: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+	{ modelId: "gemini-4-neon-xhigh", name: "Gemini Neon (XHigh)" },
+	{ modelId: "gemini-4-neon-medium", name: "Gemini Neon (Medium)" },
+	{ modelId: "gemini-4-neon-low", name: "Gemini Neon (Low)" },
+	{ modelId: "gemini-4-carbon-medium", name: "Gemini Carbon (Medium)" },
+	{ modelId: "gemini-4-carbon-high", name: "Gemini Carbon (High)" },
+	{ modelId: "gemini-4-carbon-low", name: "Gemini Carbon (Low)" },
+	{ modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
+	{ modelId: "gemini-helium-xhigh", name: "Gemini Helium (XHigh)" },
+	{ modelId: "gemini-helium-medium", name: "Gemini Helium (Medium)" },
+	{ modelId: "gemini-helium-low", name: "Gemini Helium (Low)" },
+	{ modelId: "gemini-4-hydrogen-high", name: "Gemini Hydrogen (High)" },
+	{ modelId: "gemini-4-hydrogen-xhigh", name: "Gemini Hydrogen (XHigh)" },
+	{ modelId: "gemini-4-hydrogen-medium", name: "Gemini Hydrogen (Medium)" },
+	{ modelId: "gemini-4-hydrogen-low", name: "Gemini Hydrogen (Low)" },
+	{ modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+	{ modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+	{ modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+	{ modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+	{ modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+	{ modelId: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)" },
+	{ modelId: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)" },
+	{ modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+];
+
+describe("native agy 1.6.3 offline catalog", () => {
+	it("projects the agy 1.6.3 startup/offline catalog with an exact 23-ID ACP roundtrip and known rates only", async () => {
+		vi.stubEnv("AGY_ACP_CLI", process.execPath);
+		runtime = new AntigravityRuntime(() => { throw new Error("catalog test must not spawn ACP"); });
+		const { provider } = createAntigravityProvider(runtime, {});
+		expect(provider.id).toBe(NATIVE_PROVIDER_ID);
+
+		const models = provider.getModels();
+		expect(models).toEqual(projectModels(AGY_1_6_3_INVENTORY).map((entry) => ({
+			...entry,
+			provider: NATIVE_PROVIDER_ID,
+		})));
+		expect(models.map((entry) => entry.id)).toEqual([
+			"gemini-4-neon",
+			"gemini-4-carbon",
+			"gemini-helium",
+			"gemini-4-hydrogen",
+			"gemini-pro-orchestrator-neon",
+			"gemini-pro-orchestrator",
+			"claude-opus-5-5-low",
+			"claude-opus-5-5-medium",
+			"claude-opus-5-5-high",
+			"claude-sonnet-5-5-low",
+			"claude-sonnet-5-5-medium",
+			"claude-sonnet-5-5-high",
+		]);
+
+		const roundTrippedIds: string[] = [];
+		for (const entry of models) {
+			expect(entry).toMatchObject({ provider: NATIVE_PROVIDER_ID, contextWindow: 450_000, maxTokens: 65_536 });
+			if (entry.reasoning) {
+				for (const tier of ["low", "medium", "high", "xhigh"] as const) {
+					const variant = entry.thinkingLevelMap?.[tier];
+					if (typeof variant !== "string") continue;
+					roundTrippedIds.push(variant);
+					expect(resolveAcpModelId(entry, tier)).toBe(variant);
+				}
+			} else {
+				expect(entry.thinkingLevelMap).toBeUndefined();
+				roundTrippedIds.push(entry.id);
+				expect(resolveAcpModelId(entry, "high")).toBe(entry.id);
+			}
+		}
+		expect(roundTrippedIds).toHaveLength(23);
+		expect(new Set(roundTrippedIds).size).toBe(23);
+		expect([...roundTrippedIds].sort()).toEqual(AGY_1_6_3_INVENTORY.map((entry) => entry.modelId).sort());
+
+		for (const id of ["gemini-4-neon", "gemini-helium", "gemini-4-hydrogen"]) {
+			const entry = models.find((candidate) => candidate.id === id);
+			expect(entry).toMatchObject({
+				reasoning: true,
+				thinkingLevelMap: { low: `${id}-low`, medium: `${id}-medium`, high: `${id}-high`, xhigh: `${id}-xhigh` },
+			});
+		}
+		const carbon = models.find((candidate) => candidate.id === "gemini-4-carbon");
+		expect(carbon).toMatchObject({
+			reasoning: true,
+			thinkingLevelMap: {
+				low: "gemini-4-carbon-low",
+				medium: "gemini-4-carbon-medium",
+				high: "gemini-4-carbon-high",
+				xhigh: null,
+			},
+		});
+		if (!carbon) throw new Error("expected Carbon in native fallback");
+		expect(resolveAcpModelId(carbon, "xhigh")).toBe("gemini-4-carbon-high");
+
+		// Existing catalog rates apply; families without known pricing stay at zero rather than guessing.
+		const zeroRates = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		expect(carbon.cost).toEqual({ input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 });
+		for (const entry of models) {
+			if (entry.id === "gemini-4-carbon") continue;
+			if (entry.id === "gemini-4-hydrogen") {
+				expect(entry.cost).toEqual({ input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 });
+			} else {
+				expect(entry.cost).toEqual(zeroRates);
+			}
+		}
+
+		const discover = vi.spyOn(runtime, "discoverModels");
+		const publish = vi.fn(async ({ update }: ModelsPublication) => {
+			update?.();
+			return true;
+		});
+		const stored = { ...models[0]!, id: "gemini-stored-unrelated" };
+		await provider.refreshModels!({
+			allowNetwork: false,
+			signal: new AbortController().signal,
+			stored: { models: [stored] },
+			publish,
+		});
+		expect(discover).not.toHaveBeenCalled();
+		expect(publish).not.toHaveBeenCalled();
+		expect(provider.getModels()).toEqual(models);
+	});
+
+	it("keeps the offline fallback on refresh failure and replaces it authoritatively on live discovery", async () => {
+		vi.stubEnv("AGY_ACP_CLI", process.execPath);
+		runtime = new AntigravityRuntime(() => { throw new Error("catalog test must not spawn ACP"); });
+		const { provider } = createAntigravityProvider(runtime, {});
+		const fallback = provider.getModels();
+		expect(fallback.length).toBe(12);
+
+		const publish = vi.fn(async ({ update }: ModelsPublication) => {
+			update?.();
+			return true;
+		});
+		const signal = new AbortController().signal;
+		const discover = vi.spyOn(runtime, "discoverModels").mockRejectedValueOnce(new Error("offline"));
+		await provider.refreshModels!({ allowNetwork: true, signal, publish });
+		expect(discover).toHaveBeenCalledWith(undefined, signal);
+		expect(provider.getModels()).toEqual(fallback);
+		expect(publish).not.toHaveBeenCalled();
+
+		// Live discovery advertises only two Neon tiers: no fallback model or unadvertised tier may linger.
+		discover.mockResolvedValueOnce([
+			{ modelId: "gemini-4-neon-low", name: "Gemini Neon (Low)" },
+			{ modelId: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+		]);
+		await provider.refreshModels!({ allowNetwork: true, signal, publish });
+		const live = provider.getModels();
+		expect(live.map((entry) => entry.id)).toEqual(["gemini-4-neon"]);
+		expect(live[0]).toMatchObject({
+			provider: NATIVE_PROVIDER_ID,
+			reasoning: true,
+			thinkingLevelMap: {
+				low: "gemini-4-neon-low",
+				medium: null,
+				high: "gemini-4-neon-high",
+				xhigh: null,
+			},
+		});
+		expect(publish).toHaveBeenCalledTimes(1);
+		expect(publish.mock.calls[0]?.[0]).not.toHaveProperty("persist");
+	});
+});
 
 describe("explicit native agy ACP", () => {
 	it.skipIf(process.platform === "win32")("uses host auth, bridges Pi tools without an MCP advertisement, and launches yolo", async () => {
@@ -260,5 +430,292 @@ describe("explicit native agy ACP", () => {
 			"error",
 		);
 		expect(notify.mock.calls.at(-1)?.[0]).not.toContain(NATIVE_AUTH_GUIDANCE);
+	});
+});
+
+it("isolates the full-delegation parent even when yolo is configured", async () => {
+	vi.stubEnv("AGY_ACP_CLI", process.execPath);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", "full-delegation");
+	const { resolveNativeAgy } = await import("../src/acp/native-cli.js");
+	runtime = new AntigravityRuntime();
+	await runtime.setPermissionMode("yolo");
+	expect(runtime.getPermissionMode()).toBe("default");
+	const dir = path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation");
+	expect(resolveNativeAgy(process.execPath, "yolo").args).toEqual(["acp", "--gemini-dir", dir, "--app-data-dir", "antigravity-acp"]);
+	const file = path.join(dir, "antigravity-acp/settings.json");
+	expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+	expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ permissions: {
+		deny: ["write_file(*)", "command(*)"],
+		allow: ["mcp(pi-bridge/*)"],
+	} });
+});
+
+it.each(["full-delegation", "organic"])("keeps %s workers out of the parent profile and yolo", async (mode) => {
+	vi.stubEnv("AGY_ACP_CLI", process.execPath);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", mode);
+	vi.stubEnv("GENTLE_PI_AGENTS_CHILD", "1");
+	const { resolveNativeAgy } = await import("../src/acp/native-cli.js");
+	expect(resolveNativeAgy(process.execPath, "yolo").args).toEqual(["acp"]);
+	runtime = new AntigravityRuntime();
+	expect(runtime.getPermissionMode()).toBe("default");
+	await runtime.setPermissionMode("yolo");
+	expect(runtime.getPermissionMode()).toBe("default");
+});
+
+it("passes a custom profile without rewriting settings", async () => {
+	vi.stubEnv("AGY_ACP_GEMINI_DIR", root);
+	vi.stubEnv("AGY_ACP_APP_DATA_DIR", "custom");
+	fs.mkdirSync(path.join(root, "custom"));
+	const file = path.join(root, "custom/settings.json");
+	fs.writeFileSync(file, "{}");
+	const { resolveNativeAgy } = await import("../src/acp/native-cli.js");
+	expect(resolveNativeAgy(process.execPath).args).toEqual(["acp", "--gemini-dir", root, "--app-data-dir", "custom"]);
+	expect(fs.readFileSync(file, "utf8")).toBe("{}");
+});
+
+it("resumes native sessions only within the same orchestrator profile", async () => {
+	vi.stubEnv("AGY_ACP_CLI", installFakeCli());
+	const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+	for (const mode of [undefined, undefined, "organic"]) {
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", mode);
+		runtime = new AntigravityRuntime();
+		expect((await runtime.stream(model, { messages }, { sessionId: "profile" }).stream.result()).stopReason).toBe("stop");
+		await runtime.close();
+	}
+	expect(records(callsFile).map((r) => r.method).filter((m) => /^session\/(new|resume|load)$/.test(m)))
+		.toEqual(["session/new", "session/resume", "session/new"]);
+});
+
+describe("persistent orchestrator mode and native CLI path", () => {
+	it("persists orchestratorMode and resolves nativeProfile from config.json with env precedence", async () => {
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("AGY_ACP_CLI", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+		const { loadConfig, saveOrchestratorMode, nativeProfile, savePermissionMode } = await import("../src/config.js");
+
+		expect(loadConfig().orchestratorMode).toBeUndefined();
+		expect(nativeProfile()).toMatchObject({ mode: "default", restricted: false, forbidSkipPermissions: false, provision: false });
+
+		saveOrchestratorMode("organic");
+		expect(loadConfig().orchestratorMode).toBe("organic");
+		expect(nativeProfile()).toMatchObject({ mode: "organic", restricted: false, forbidSkipPermissions: false, dir: undefined });
+
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", "1");
+		expect(nativeProfile()).toMatchObject({ mode: "organic", restricted: false, forbidSkipPermissions: true, dir: undefined });
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+
+		saveOrchestratorMode("full-delegation");
+		expect(loadConfig().orchestratorMode).toBe("full-delegation");
+		expect(nativeProfile()).toMatchObject({
+			mode: "full-delegation",
+			restricted: true,
+			forbidSkipPermissions: true,
+			dir: path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation"),
+			provision: true,
+		});
+
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", "organic");
+		expect(nativeProfile()).toMatchObject({ mode: "organic", restricted: false, forbidSkipPermissions: false, dir: undefined });
+
+		savePermissionMode("auto_edit");
+		expect(loadConfig()).toMatchObject({ permissions: "auto_edit", orchestratorMode: "full-delegation" });
+
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		saveOrchestratorMode("default");
+		expect(loadConfig().orchestratorMode).toBe("default");
+		expect(nativeProfile()).toMatchObject({ mode: "default", restricted: false });
+	});
+
+	it("reads nativeCliPath from config.json with AGY_ACP_CLI precedence in config and runtime", async () => {
+		vi.stubEnv("AGY_ACP_CLI", undefined);
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+		const { loadConfig, resolveNativeCliPath, resolveConfigPath } = await import("../src/config.js");
+		const file = resolveConfigPath();
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, JSON.stringify({ nativeCliPath: "  /opt/native/agy  ", orchestratorMode: "invalid-mode" }));
+		expect(loadConfig()).toMatchObject({ nativeCliPath: "/opt/native/agy" });
+		expect(loadConfig().orchestratorMode).toBeUndefined();
+		expect(resolveNativeCliPath()).toBe("/opt/native/agy");
+
+		runtime = new AntigravityRuntime();
+		expect(runtime.usesNativeCli).toBe(true);
+		expect(() => runtime?.nativeCliCommand()).toThrow("AGY_ACP_CLI must be the absolute path");
+		await runtime.close();
+		runtime = undefined;
+
+		vi.stubEnv("AGY_ACP_CLI", "");
+		expect(resolveNativeCliPath()).toBe("");
+		vi.stubEnv("AGY_ACP_CLI", process.execPath);
+		expect(resolveNativeCliPath()).toBe(process.execPath);
+		runtime = new AntigravityRuntime();
+		expect(runtime.nativeCliCommand()).toBe(process.execPath);
+
+		fs.writeFileSync(file, JSON.stringify({ nativeCliPath: "   " }));
+		expect(loadConfig().nativeCliPath).toBeUndefined();
+		vi.stubEnv("AGY_ACP_CLI", undefined);
+		expect(resolveNativeCliPath()).toBeUndefined();
+	});
+});
+
+describe("orchestratorMode auto", () => {
+	const fullMarker = "Intro\nYou are a COORDINATOR in full delegation mode:\nFollow the plan.";
+	const organicMarker = "Intro\nYou are a COORDINATOR who executes understood work inline.\nStay lean.";
+	const managedDir = () => path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation");
+	const gentleConfigHome = () => path.join(root, "gentle-ai-config");
+
+	it("detects full-delegation and organic from trusted instructions", async () => {
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+		const { loadConfig, nativeProfile, saveOrchestratorMode } = await import("../src/config.js");
+
+		saveOrchestratorMode("auto");
+		expect(loadConfig().orchestratorMode).toBe("auto");
+		expect(nativeProfile(undefined, fullMarker)).toMatchObject({
+			mode: "full-delegation",
+			restricted: true,
+			forbidSkipPermissions: true,
+			dir: managedDir(),
+			provision: true,
+		});
+		expect(nativeProfile(undefined, organicMarker)).toMatchObject({
+			mode: "organic",
+			restricted: false,
+			forbidSkipPermissions: false,
+			dir: undefined,
+		});
+		expect(nativeProfile(undefined, `${fullMarker}\n${organicMarker}`)).toMatchObject({
+			mode: "default",
+			restricted: false,
+			forbidSkipPermissions: false,
+		});
+	});
+
+	it("prefers GENTLE_PI_ORCHESTRATOR_MODE over instructions and profiles.json", async () => {
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+		const { loadConfig, nativeProfile, saveOrchestratorMode } = await import("../src/config.js");
+
+		saveOrchestratorMode("auto");
+		fs.mkdirSync(gentleConfigHome(), { recursive: true });
+		fs.writeFileSync(
+			path.join(gentleConfigHome(), "profiles.json"),
+			JSON.stringify({ active: "gentle", workflow: { gentle: { orchestratorMode: "full-delegation" } } }),
+		);
+
+		vi.stubEnv("GENTLE_PI_ORCHESTRATOR_MODE", "organic");
+		expect(nativeProfile(undefined, fullMarker)).toMatchObject({
+			mode: "organic",
+			restricted: false,
+			forbidSkipPermissions: false,
+			dir: undefined,
+		});
+		expect(loadConfig().orchestratorMode).toBe("auto");
+
+		vi.stubEnv("GENTLE_PI_ORCHESTRATOR_MODE", "full-delegation");
+		expect(nativeProfile(undefined, organicMarker)).toMatchObject({
+			mode: "full-delegation",
+			restricted: true,
+			forbidSkipPermissions: true,
+			dir: managedDir(),
+		});
+	});
+
+	it("falls back to profiles.json when instructions have no marker and defaults when unavailable", async () => {
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+		const { nativeProfile, saveOrchestratorMode } = await import("../src/config.js");
+
+		saveOrchestratorMode("auto");
+		expect(nativeProfile(undefined, "no coordinator marker here")).toMatchObject({
+			mode: "default",
+			restricted: false,
+		});
+
+		fs.mkdirSync(gentleConfigHome(), { recursive: true });
+		const profiles = path.join(gentleConfigHome(), "profiles.json");
+		fs.writeFileSync(
+			profiles,
+			JSON.stringify({ active: "delivery", workflow: { delivery: { orchestratorMode: "organic" } } }),
+		);
+		expect(nativeProfile(undefined, "no marker")).toMatchObject({
+			mode: "organic",
+			restricted: false,
+			dir: undefined,
+		});
+		expect(nativeProfile()).toMatchObject({ mode: "organic", restricted: false });
+
+		fs.writeFileSync(profiles, "{not json");
+		expect(nativeProfile(undefined, "no marker")).toMatchObject({ mode: "default", restricted: false });
+
+		fs.rmSync(profiles);
+		vi.stubEnv("GENTLE_PI_CONFIG_HOME", undefined);
+		fs.mkdirSync(path.join(root, "gentle-shell-config"), { recursive: true });
+		fs.writeFileSync(
+			path.join(root, "gentle-shell-config", "profiles.json"),
+			JSON.stringify({ active: "shell", workflow: { shell: { orchestratorMode: "full-delegation" } } }),
+		);
+		expect(nativeProfile(undefined, "no marker")).toMatchObject({
+			mode: "full-delegation",
+			restricted: true,
+			dir: managedDir(),
+		});
+	});
+
+	it("lets an explicit AGY_ACP_ORCHESTRATOR_MODE override persisted auto", async () => {
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", "organic");
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+		const { nativeProfile, saveOrchestratorMode } = await import("../src/config.js");
+
+		saveOrchestratorMode("auto");
+		fs.mkdirSync(gentleConfigHome(), { recursive: true });
+		fs.writeFileSync(
+			path.join(gentleConfigHome(), "profiles.json"),
+			JSON.stringify({ active: "gentle", workflow: { gentle: { orchestratorMode: "full-delegation" } } }),
+		);
+		expect(nativeProfile(undefined, fullMarker)).toMatchObject({
+			mode: "organic",
+			restricted: false,
+			forbidSkipPermissions: false,
+			dir: undefined,
+		});
+	});
+
+	it("keeps auto-resolved full-delegation children out of the restricted parent profile", async () => {
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", "1");
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+		const { nativeProfile, saveOrchestratorMode } = await import("../src/config.js");
+
+		saveOrchestratorMode("auto");
+		expect(nativeProfile(undefined, fullMarker)).toMatchObject({
+			mode: "default",
+			restricted: false,
+			forbidSkipPermissions: true,
+			dir: undefined,
+			provision: false,
+		});
+	});
+
+	it("ignores inherited prototype keys in profiles.json workflow lookups", async () => {
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+		const { nativeProfile, resolveAutoOrchestratorMode, saveOrchestratorMode } = await import("../src/config.js");
+
+		saveOrchestratorMode("auto");
+		fs.mkdirSync(gentleConfigHome(), { recursive: true });
+		const profiles = path.join(gentleConfigHome(), "profiles.json");
+		for (const active of ["toString", "__proto__", "constructor"]) {
+			fs.writeFileSync(profiles, JSON.stringify({ active, workflow: {} }));
+			expect(resolveAutoOrchestratorMode()).toBe("default");
+			expect(nativeProfile(undefined, "no marker")).toMatchObject({ mode: "default", restricted: false });
+		}
 	});
 });

@@ -6,6 +6,10 @@ import { MAX_CONTEXT_WINDOW, MAX_OUTPUT_TOKENS } from "./models.js";
 export type PermissionMode = "default" | "auto_edit" | "yolo";
 export type RuntimeUpdateMode = "automatic" | "notify" | "manual";
 export type ToolActivityMode = "off" | "compact" | "full";
+export type OrchestratorMode = "default" | "auto" | "organic" | "full-delegation";
+
+const FULL_DELEGATION_MARKER = "You are a COORDINATOR in full delegation mode:";
+const ORGANIC_MARKER = "You are a COORDINATOR who executes understood work inline.";
 
 export interface AntigravityAcpConfig {
 	permissions: PermissionMode;
@@ -13,6 +17,10 @@ export interface AntigravityAcpConfig {
 	toolActivity: ToolActivityMode;
 	contextWindow?: number;
 	nativeWorkflows: boolean;
+	/** Refuse mutating delegation: every `ask_antigravity` run goes out sandboxed and in plan mode. */
+	readonly?: boolean;
+	orchestratorMode?: OrchestratorMode;
+	nativeCliPath?: string;
 	enabledTools?: string[];
 	disabledTools: string[];
 }
@@ -68,6 +76,11 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 		toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
 		...(contextWindow === undefined ? {} : { contextWindow }),
 		nativeWorkflows: parsed.nativeWorkflows === true,
+		...(parsed.readonly === true ? { readonly: true as const } : {}),
+		...(isOrchestratorMode(parsed.orchestratorMode) ? { orchestratorMode: parsed.orchestratorMode } : {}),
+		...(typeof parsed.nativeCliPath === "string" && parsed.nativeCliPath.trim().length > 0
+			? { nativeCliPath: parsed.nativeCliPath.trim() }
+			: {}),
 		...(parsed.enabledTools === undefined ? {} : { enabledTools: parseToolNames(parsed.enabledTools) }),
 		disabledTools: parseToolNames(parsed.disabledTools),
 	};
@@ -98,6 +111,19 @@ export function saveRuntimeUpdateMode(mode: RuntimeUpdateMode, file = resolveCon
 
 export function saveToolActivityMode(mode: ToolActivityMode, file = resolveConfigPath()): void {
 	writeConfig({ ...loadConfig(file), toolActivity: mode }, file);
+}
+
+export function saveReadonly(enabled: boolean, file = resolveConfigPath()): void {
+	writeConfig({ ...loadConfig(file), readonly: enabled }, file);
+}
+
+export function saveOrchestratorMode(mode: OrchestratorMode, file = resolveConfigPath()): void {
+	writeConfig({ ...loadConfig(file), orchestratorMode: mode }, file);
+}
+
+export function resolveNativeCliPath(file = resolveConfigPath()): string | undefined {
+	if (process.env.AGY_ACP_CLI !== undefined) return process.env.AGY_ACP_CLI;
+	return loadConfig(file).nativeCliPath;
 }
 
 function writeConfig(config: AntigravityAcpConfig, file: string): void {
@@ -146,7 +172,76 @@ export function isToolActivityMode(value: unknown): value is ToolActivityMode {
 	return value === "off" || value === "compact" || value === "full";
 }
 
+export function isOrchestratorMode(value: unknown): value is OrchestratorMode {
+	return value === "default" || value === "auto" || value === "organic" || value === "full-delegation";
+}
+
 export function permissionModeLabel(mode: PermissionMode): string {
 	if (mode === "auto_edit") return "auto-edit";
 	return mode;
 }
+
+type ResolvedOrchestratorMode = "default" | "organic" | "full-delegation";
+
+export function resolveAutoOrchestratorMode(instructions?: string): ResolvedOrchestratorMode {
+	const envMode = process.env.GENTLE_PI_ORCHESTRATOR_MODE?.trim();
+	if (envMode === "full-delegation" || envMode === "organic") return envMode;
+	if (instructions !== undefined) {
+		const hasFullDelegation = instructions.includes(FULL_DELEGATION_MARKER);
+		const hasOrganic = instructions.includes(ORGANIC_MARKER);
+		if (hasFullDelegation && !hasOrganic) return "full-delegation";
+		if (hasOrganic && !hasFullDelegation) return "organic";
+	}
+	const configHome = process.env.GENTLE_PI_CONFIG_HOME?.trim()
+		|| process.env.GENTLE_SHELL_CONFIG_HOME?.trim()
+		|| path.join(path.dirname(resolvePiAgentDir()), "gentle-ai");
+	try {
+		const parsed: unknown = JSON.parse(fs.readFileSync(path.join(configHome, "profiles.json"), "utf8"));
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const record = parsed as Record<string, unknown>;
+			const active = record.active;
+			const workflow = record.workflow;
+			if (typeof active === "string" && workflow && typeof workflow === "object" && !Array.isArray(workflow) &&
+				Object.hasOwn(workflow, active)) {
+				const profile = (workflow as Record<string, unknown>)[active];
+				if (profile && typeof profile === "object" && !Array.isArray(profile) &&
+					Object.hasOwn(profile, "orchestratorMode")) {
+					const mode = (profile as Record<string, unknown>).orchestratorMode;
+					if (mode === "full-delegation" || mode === "organic") return mode;
+				}
+			}
+		}
+	} catch {
+		// Missing or malformed profiles.json falls back to the default mode.
+	}
+	return "default";
+}
+
+function resolveRequestedOrchestratorMode(
+	envRequested: string | undefined,
+	persisted: OrchestratorMode | undefined,
+	instructions?: string,
+): ResolvedOrchestratorMode {
+	if (envRequested === "full-delegation" || envRequested === "organic" || envRequested === "default") return envRequested;
+	if (envRequested === "auto") return resolveAutoOrchestratorMode(instructions);
+	if (persisted === "full-delegation" || persisted === "organic" || persisted === "default") return persisted;
+	if (persisted === "auto") return resolveAutoOrchestratorMode(instructions);
+	return "default";
+}
+
+export function nativeProfile(file = resolveConfigPath(), instructions?: string) {
+	const envRequested = process.env.AGY_ACP_ORCHESTRATOR_MODE?.trim();
+	const requested = resolveRequestedOrchestratorMode(envRequested, loadConfig(file).orchestratorMode, instructions);
+	const child = process.env.GENTLE_PI_AGENTS_CHILD === "1";
+	const restricted = requested === "full-delegation" && !child;
+	const forbidSkipPermissions = restricted || (child && (requested === "full-delegation" || requested === "organic"));
+	const mode = restricted ? "full-delegation" : requested === "organic" ? "organic" : "default";
+	const custom = process.env.AGY_ACP_GEMINI_DIR?.trim();
+	const managed = path.resolve(resolveConfigRoot(), "profiles", "full-delegation");
+	const dir = child && (requested === "full-delegation" || (custom && path.resolve(custom) === managed))
+		? undefined : custom ? path.resolve(custom) : restricted ? managed : undefined;
+	const appDataDir = process.env.AGY_ACP_APP_DATA_DIR?.trim() || "antigravity-acp";
+	return { mode, restricted, forbidSkipPermissions, dir, appDataDir, provision: restricted && !custom };
+}
+
+export type NativeProfile = ReturnType<typeof nativeProfile>;

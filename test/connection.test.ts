@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
@@ -404,4 +406,53 @@ describe("AntigravityAcpConnection", () => {
 		}
 		expect(connection.process.alive).toBe(false);
 	});
+});
+
+it("retains a mode update that arrives before the session response", async () => {
+	const connection = new AntigravityAcpConnection({ cwd: process.cwd(), command: process.execPath, args: [fakeAgent, "early-mode"] });
+	try {
+		expect((await connection.newSession(process.cwd())).modes).toEqual({ currentModeId: "default", availableModes: [] });
+	} finally {
+		await connection.close();
+	}
+});
+
+it.each([
+	["1.5.25", false], ["1.5.26-rc.1", false], ["1.5.26+build", true], ["1.6.4", true],
+	["1.6.4-01", false], ["1.6.4+..", false], ["invalid", false],
+] as const)("gates eager tools by the parsed ACP version %s", async (version, eager) => {
+	const { sessionFeatures } = await import("../src/acp/connection.js");
+	const info = { protocolVersion: 1, agentInfo: { name: "agy", version } };
+	expect(sessionFeatures(info, [{ name: "pi-bridge", type: "http", url: "http://localhost", headers: [] }]))
+		.toEqual({ eager });
+});
+
+it("omits systemPrompt.append while forwarding eagerMcpServers for modern sessions", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-connection-meta-"));
+	const log = path.join(root, "calls.jsonl");
+	fs.writeFileSync(log, "");
+	const connection = new AntigravityAcpConnection({
+		cwd: process.cwd(),
+		command: process.execPath,
+		args: [fakeAgent, "modern-meta"],
+		env: { ...process.env, FAKE_AGENT_LOG_FILE: log },
+	});
+	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
+		.map((line) => JSON.parse(line) as { method: string; params?: { _meta?: { antigravity?: Record<string, unknown> } } });
+	const server = { type: "http" as const, name: "pi-bridge", url: "http://localhost", headers: [] };
+	try {
+		const info = await connection.initialize();
+		expect(info.agentCapabilities?._meta).toEqual({ antigravity: { systemPrompt: { append: true } } });
+		await connection.newSession(process.cwd(), undefined, [server]);
+		await connection.loadSession("saved", process.cwd(), [server]);
+		await connection.resumeSession("saved", process.cwd(), [server]);
+		for (const method of ["session/new", "session/load", "session/resume"]) {
+			const antigravity = entries().find((entry) => entry.method === method)?.params?._meta?.antigravity;
+			expect(antigravity?.eagerMcpServers).toEqual(["pi-bridge"]);
+			expect(antigravity).not.toHaveProperty("systemPrompt");
+		}
+	} finally {
+		await connection.close();
+		fs.rmSync(root, { recursive: true, force: true });
+	}
 });

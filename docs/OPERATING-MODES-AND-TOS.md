@@ -1,0 +1,136 @@
+# Operating Modes and Antigravity Terms
+
+This guide explains how `orchestratorMode` changes provider behavior, how permissions interact with restricted modes, how mid-session model switching preserves conversation continuity, and a transparent notice about the Google Antigravity Additional Terms, Section 6.
+
+> This document is informational, not legal advice. Google owns the final interpretation of its terms.
+
+## Operating modes
+
+`orchestratorMode` is stored in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (default Pi agent dir: `~/.pi/agent`). Change it with `/antigravity-acp orchestrator <mode>` or edit the config directly. `AGY_ACP_ORCHESTRATOR_MODE` overrides the persisted value.
+
+| Mode | Behavior |
+| --- | --- |
+| `default` | Standard provider behavior: no forced profile isolation, normal Pi MCP bridge tools, and configured permissions. |
+| `auto` | Recommended for Gentle Shell Terminal and GPUI. Resolves the active profile live on every turn and selects `organic`, `full-delegation`, or `default` behavior without restarting or forking Gentle Shell. |
+| `organic` | Uses the unmodified `agy` profile. The coordinator executes understood work inline with native write and command tools available. |
+| `full-delegation` | Coordinator isolation with an isolated `--gemini-dir` profile, provisioned `settings.json`, restricted MCP tool projection, and suppressed permission-skip flags. |
+
+### How `auto` resolves each turn
+
+`auto` evaluates in this order:
+
+1. `GENTLE_PI_ORCHESTRATOR_MODE` when set to `organic` or `full-delegation`.
+2. The active coordinator instructions: the `full-delegation` coordinator marker selects `full-delegation`; the inline-execution marker selects `organic`.
+3. `profiles.json` in the Gentle Shell config home (`GENTLE_PI_CONFIG_HOME`, `GENTLE_SHELL_CONFIG_HOME`, or a `gentle-ai` directory beside the Pi agent directory), using the active profile's `orchestratorMode`.
+4. Fallback to `default` when no profile mode is present or the file is missing or malformed.
+
+Because resolution happens per turn, Gentle Shell profiles can switch between `organic` and `full-delegation` in Terminal or GPUI without restarting or duplicating the application.
+
+### `full-delegation` coordinator isolation
+
+When `full-delegation` is active for a non-child process:
+
+- **Isolated profile:** the provider launches `agy acp` with `--gemini-dir <config-root>/profiles/full-delegation --app-data-dir <app-data-dir>` (default app data dir: `antigravity-acp`). A custom `AGY_ACP_GEMINI_DIR` override still applies when set, uses that directory, and disables automatic `settings.json` provisioning (`src/config.ts:244`, `src/acp/native-cli.ts:47`), so the default `write_file(*)` / `command(*)` deny policy is not automatically provisioned for custom `--gemini-dir` directories.
+- **Provisioned `settings.json` (managed profile only):** when no custom `AGY_ACP_GEMINI_DIR` is set, a private `settings.json` is written inside the isolated profile:
+
+  ```json
+  {
+    "permissions": {
+      "deny": ["write_file(*)", "command(*)"],
+      "allow": ["mcp(pi-bridge/*)"]
+    }
+  }
+  ```
+
+  For the managed profile, Antigravity-native direct project writes and commands are denied, while eager `pi-bridge` MCP tools are allowed.
+- **Restricted MCP bridge:** Pi mutating tools (`write`, `edit`, `bash`, `bash_background`, `codemode`) are excluded from the bridge, so Antigravity cannot call `bash_background` or `codemode` through MCP in this mode. Only safe core tools — `read`, `ls`, `grep`, `find`, `todo`, `ask_user_choice`, `ask_user_question`, `gentle_odd_phase`, `subagent_*`, `mem_*`, and `mcp__codegraph__*` — are eligible for the eager `pi-bridge` server; all other Pi tools stay on the lazy `pi-ext` server under plugin approval. The host review tools `gentle_review`, `gentle_review_run`, `gentle_review_scope`, `gentle_review_capture`, and `gentle_review_capture_group` are always excluded from MCP projection (matching those specific host tool names, not an arbitrary `gentle_review*` wildcard).
+- **No permission bypass:** `--dangerously-skip-permissions` is never passed for a restricted `full-delegation` coordinator, regardless of the configured `permissions` value.
+- **Child workers:** a process started with `GENTLE_PI_AGENTS_CHILD=1` bypasses coordinator isolation and provisioning, so a delegated child worker can retain its own scoped permissions. Skip-permission launch flags remain forbidden for child profiles running in `full-delegation` or `organic` modes.
+
+## Permissions default
+
+`permissions` defaults to `"yolo"` for upstream parity with [`zacbemis/pi-antigravity-acp-provider`](https://github.com/zacbemis/pi-antigravity-acp-provider). In this mode Antigravity-native commands and edits run without confirmation, and the native CLI may receive `--dangerously-skip-permissions`.
+
+To opt into per-action confirmations:
+
+```text
+/antigravity-acp permissions default
+```
+
+Or set it in `config.json`:
+
+```json
+{
+  "permissions": "default"
+}
+```
+
+Available modes:
+
+| Mode | Behavior |
+| --- | --- |
+| `yolo` | Allow commands and edits automatically (default). |
+| `auto_edit` | Allow edits automatically; commands may ask. Exposed as `auto-edit` in the command selector. |
+| `default` | Ask before sensitive operations. |
+
+Notes:
+
+- The provider uses a single-use, fail-closed permission broker for prompting modes. New and restored sessions must advertise and confirm the requested mode; unsupported modes fail closed with the advertised mode names rather than silently falling back. Failed mode switches or unexpected mode-change notifications close and invalidate the affected session.
+- `full-delegation` coordinators and child profiles in `full-delegation` or `organic` automatically suppress `--dangerously-skip-permissions`, even if `permissions` is `"yolo"`.
+- Disabling ACP filesystem or terminal client callbacks is not a sandbox for Antigravity-native tools. Pi hooks govern tools routed through the `pi_` MCP namespace; native tools are governed by Antigravity policy and ACP permission requests.
+
+## Lossless mid-session model switching and context continuity
+
+Stateless HTTP providers such as Codex, Claude, and DeepSeek receive the full conversation history on every request. The `agy` ACP runtime instead flattens the outgoing context and current request into a single `USER_INPUT` capped at roughly `192 KB`. To keep the payload below that limit, the provider enforces a `180,000`-byte UTF-8 prompt budget (`MAX_PROMPT_BYTES`) and leaves margin for runtime framing and Antigravity limits.
+
+Switching from a stateless provider to Gemini ACP mid-session preserves 100% of Pi's transcript. The budgeting step builds an outgoing payload only: it never mutates Pi's `context.messages` or history fingerprint, and it never triggers Pi's `/compact` on model switch. Returning to a stateless provider later reconstructs from the complete Pi history without lossy mutation.
+
+### Conversation-first budgeting order
+
+`src/stream/context.ts` budgets the payload in this order:
+
+1. **Protect instructions and the current request.** System instructions, the current Pi request, and image attachments are never trimmed. If the instructions and current request alone cannot fit within `180 KB`, the prompt fails and asks you to shorten them instead of truncating.
+2. **Compact older tool payloads first.** Non-pinned tool calls and tool results larger than `600` bytes retain a `240`-byte head and `240`-byte tail plus an explicit omitted-byte marker. This happens before any user or assistant turn is dropped.
+3. **Anchor the earliest user goal.** If the prompt still exceeds the budget, the earliest `User` message becomes a head anchor when space allows, and the newest entries fill the remaining space newest-first. Middle history is omitted with an explicit marker.
+4. **Keep the active tool turn coherent.** Active tool-loop entries stay pinned in the prompt so the current Pi tool turn remains coherent even when earlier bodies are compacted, but oversized pinned tool bodies can still be truncated when required to stay within the `180,000`-byte ACP prompt budget.
+5. **Spill older history to disk when budget allows.** When compaction or omission occurs, the older history is written best-effort to an indexed Markdown spillover file only when sufficient remaining prompt budget exists for the spillover notice, and the prompt then includes its path with guidance to use `read` or `pi_read` with `offset` and `limit` for exact older details.
+
+After the system instructions and framing, the practical budget for conversation history is roughly `105 KB`, depending on the active profile and instructions. Pure dialogue beyond that budget keeps the newest turns in the prompt and spills older history to the indexed file when space permits; Pi's own transcript remains complete and 100% lossless, while the outgoing ACP payload is bounded.
+
+### Spillover files
+
+`src/stream/context-spill.ts` writes spillover files under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/context-spill/`:
+
+- The directory is created with mode `0o700`; each file is written with mode `0o600`.
+- Files are named from the SHA-256 of the scoped session/binding key plus `.md`.
+- Each file starts with an index mapping entries to `L<start>-L<end>` line ranges.
+- Spillover writes are best-effort and only emitted when the remaining prompt budget can fit the spillover notice plus reserve; a failure never fails the prompt. A binding's file is removed when the binding is cleaned up, and the directory is pruned after 64 retained files or 7 days.
+
+## Google Antigravity Additional Terms (Section 6) — Transparent Notice
+
+This section is a plain-language notice, not legal advice. Review the official [Google Antigravity Additional Terms](https://antigravity.google/terms/); Google owns the final interpretation.
+
+### Intended and supported use
+
+- **Personal use only** with the unmodified official `agy` CLI (or the official managed standalone ACP runtime) and the official CLI login flow.
+- Use official mechanisms: ACP over `agy acp`, official MCP servers such as `pi-bridge` and `pi-ext`, rules, `settings.json` customization, and ordinary subagent/tool invocation (including headless `agy -p` through `ask_antigravity`).
+- This provider does not patch or replace the `agy` binary, extract OAuth tokens, call private or undocumented endpoints, bypass the runtime, or support account sharing or reselling.
+
+### Official usage vs. prohibited raw model proxying
+
+Section 6(b) prohibits modifying or bypassing the Antigravity runtime and repurposing the Antigravity harness as a raw model proxy for an external agent loop or inference backend.
+
+| Official, supported usage | Prohibited Clause 6(b) raw-proxy pattern |
+| --- | --- |
+| Unmodified `agy acp` with official CLI login and a personal account | OAuth token extraction or reuse outside official login; account sharing or reselling |
+| ACP/MCP tools (`pi-bridge`, `pi-ext`), rules, and `settings.json` | Repurposing the harness as a raw model backend, including `enabledTools: []` raw-proxy arrangements |
+| Ordinary delegation and subagent use (`ask_antigravity`, headless `agy -p`) | Private or undocumented endpoints; OpenAI-compatible or other raw inference proxies |
+
+Keep Antigravity in its own agent role with its own tools. Do not use `enabledTools: []` (or any other configuration) to reduce Antigravity to a model-only backend for an external inference loop, and do not expose it through an OpenAI-compatible or raw proxy endpoint.
+
+### Recommended everyday configuration
+
+- **`auto` or `organic`** are the recommended everyday defaults for personal use. They run the unmodified `agy` harness with its native agent role and tools while the host coordinates work; `auto` follows the active Gentle Shell profile each turn.
+- Reserve **`full-delegation`** for cases that require strict coordinator write and command isolation through official `settings.json` and MCP mechanisms. Because the host strongly directs orchestration in this mode, some residual interpretation risk under Clause 6(b) remains; evaluate it for your use case.
+- Keep `agy` updated and unmodified, authenticate only through the official CLI login flow, use personal accounts only, and never expose Antigravity as a raw or OpenAI-compatible proxy.
+- Re-check the official terms and your operating mode whenever `agy` is updated or the orchestration setup changes.

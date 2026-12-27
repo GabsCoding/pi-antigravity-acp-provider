@@ -1,6 +1,7 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { PermissionMode } from "../config.js";
+import { nativeProfile, type PermissionMode } from "../config.js";
 import { AntigravityAcpError } from "./errors.js";
 
 export function nativeAgySupportsMcpHttp(advertised: boolean | undefined): boolean {
@@ -13,24 +14,41 @@ export function nativeAgyPermissionPolicy(mode: PermissionMode): { acpPolicy: Pe
 	return mode === "yolo" ? { acpPolicy: "default", skipPermissions: true } : { acpPolicy: mode, skipPermissions: false };
 }
 
-export function resolveNativeAgy(pathSetting: string, mode: PermissionMode = "default"): { command: string; args: string[] } {
-	const command = pathSetting.trim();
-	if (path.isAbsolute(command)) {
-		try {
-			fs.accessSync(command, fs.constants.X_OK);
-			if (fs.statSync(command).isFile()) {
-				const args = ["acp"];
-				if (nativeAgyPermissionPolicy(mode).skipPermissions) args.push("--dangerously-skip-permissions");
-				return { command, args };
-			}
-		} catch {
-			// Report the explicit CLI configuration error instead of selecting another runtime.
-		}
+function provisionProfile(dir: string, appDataDir: string): void {
+	if (!/^[a-zA-Z0-9_-]+$/.test(appDataDir)) throw new Error("Invalid managed AGY_ACP_APP_DATA_DIR");
+	const folder = path.join(dir, appDataDir);
+	for (const target of [dir, folder]) {
+		fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+		if (!fs.lstatSync(target).isDirectory()) throw new Error("Expected a private profile directory");
+		fs.chmodSync(target, 0o700);
 	}
-	throw new AntigravityAcpError(
-		"spawn",
-		"AGY_ACP_CLI must be the absolute path to an executable agy CLI. Unset it to use the standalone ACP server.",
-	);
+	const permissions = {
+		deny: ["write_file(*)", "command(*)"],
+		allow: ["mcp(pi-bridge/*)"],
+	};
+	const temp = path.join(folder, randomUUID());
+	fs.writeFileSync(temp, JSON.stringify({ permissions }), { mode: 0o600, flag: "wx" });
+	fs.renameSync(temp, path.join(folder, "settings.json"));
+}
+
+export function resolveNativeAgy(pathSetting: string, mode: PermissionMode = "default", profile = nativeProfile()): { command: string; args: string[] } {
+	const command = pathSetting.trim();
+	try {
+		if (!path.isAbsolute(command) || !fs.statSync(command).isFile()) throw new Error();
+		fs.accessSync(command, fs.constants.X_OK);
+	} catch {
+		throw new AntigravityAcpError(
+			"spawn",
+			"AGY_ACP_CLI must be the absolute path to an executable agy CLI. Unset it to use the standalone ACP server.",
+		);
+	}
+	const args = ["acp"];
+	if (profile.dir) {
+		if (profile.provision) provisionProfile(profile.dir, profile.appDataDir);
+		args.push("--gemini-dir", profile.dir, "--app-data-dir", profile.appDataDir);
+	}
+	if (!profile.forbidSkipPermissions && nativeAgyPermissionPolicy(mode).skipPermissions) args.push("--dangerously-skip-permissions");
+	return { command, args };
 }
 
 export const NATIVE_PROVIDER_ID = "antigravity-acp-cli";

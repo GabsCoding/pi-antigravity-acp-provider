@@ -1,7 +1,9 @@
-# Research workspace
 node_modules/
 dist/
 coverage/
 *.log
 *.tgz
 .env*
+.DS_Store
+.atl/
+.codegraph/

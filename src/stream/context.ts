@@ -6,6 +6,10 @@ import { AntigravityAcpError } from "../acp/errors.js";
 // agy truncates the flattened text of one USER_INPUT at about 192 KB (#150).
 // Leave ~12 KB for runtime framing; image blocks travel separately from that text.
 const MAX_PROMPT_BYTES = 180_000;
+const COMPACT_OLDER_TOOL_BYTES = 600;
+const COMPACT_OLDER_TOOL_HEAD_BYTES = 240;
+const COMPACT_OLDER_TOOL_TAIL_BYTES = 240;
+const HEAD_ANCHOR_MIN_BYTES = 8_192;
 const ENTRY_SEPARATOR = "\n\n";
 const INSTRUCTION_PREFIX = "# Pi session instructions\n\n";
 const HISTORY_HEADING =
@@ -65,6 +69,7 @@ interface HistoryEntry {
 	/** Active tool-loop identities survive even when their bodies cannot. */
 	pinned?: boolean;
 	toolResult?: boolean;
+	toolCall?: boolean;
 }
 
 export function buildPromptParts(
@@ -72,7 +77,23 @@ export function buildPromptParts(
 	fresh: boolean,
 	unseenStart?: number,
 	replayFrom?: number,
+	toolReference?: string,
+	options?: { extensionDelta?: boolean; writeSpillover?: (content: string) => string | undefined },
 ): PromptParts {
+	if (options?.extensionDelta) {
+		const start = unseenStart ?? 0;
+		const entries: HistoryEntry[] = [];
+		let lastIncludedIndex = start - 1;
+		for (let index = start; index < context.messages.length; index++) {
+			const message = context.messages[index];
+			if (message?.role !== "user") continue;
+			entries.push(...formatMessage(message, false));
+			lastIncludedIndex = index;
+		}
+		const text = boundedSection(DELTA_HEADING, entries, MAX_PROMPT_BYTES);
+		if (!text) return { prompt: [], messageCount: start };
+		return { prompt: [{ type: "text", text }], messageCount: lastIncludedIndex + 1 };
+	}
 	const latestIndex = findLatestUserIndex(context.messages);
 	if (latestIndex < 0) throw new AntigravityAcpError("invalid_input", "No user message to send to Antigravity ACP");
 
@@ -138,14 +159,25 @@ export function buildPromptParts(
 	if (instructionBytes + tailBytes(withoutHistory) > MAX_PROMPT_BYTES) {
 		throw new AntigravityAcpError("invalid_input", `Pi instructions and current request do not fit in ${MAX_PROMPT_BYTES} bytes; shorten them rather than truncating the request`);
 	}
-	const withHistory = tail(true);
-	const historyBudget = MAX_PROMPT_BYTES - instructionBytes - tailBytes(withHistory) -
+	const withContext = tail(true);
+	const withContextBytes = tailBytes(withContext);
+	const historyBudget = MAX_PROMPT_BYTES - instructionBytes - withContextBytes -
 		(instructions ? utf8Bytes(REQUEST_BOUNDARY) : 0);
-	const history = boundedSection(fresh ? HISTORY_HEADING : DELTA_HEADING, entries, historyBudget);
-	const contextText = [instructionSection, history].filter(Boolean).join(REQUEST_BOUNDARY);
-	const prompt = history ? withHistory : withoutHistory;
+	const history = boundedSection(fresh ? HISTORY_HEADING : DELTA_HEADING, entries, historyBudget, options?.writeSpillover);
+	let contextText = [instructionSection, history].filter(Boolean).join(REQUEST_BOUNDARY);
+	let prompt = history ? withContext : withoutHistory;
+	if (!contextText && prompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
+
+	// Schema guidance uses spare bytes only; never shrink the retained history to fit it.
+	if (fresh && toolReference) {
+		const section = instructionSection ? `${instructionSection}\n\n${toolReference}` : toolReference;
+		const candidate = history ? `${section}${REQUEST_BOUNDARY}${history}` : section;
+		if (utf8Bytes(candidate) + withContextBytes <= MAX_PROMPT_BYTES) {
+			contextText = candidate;
+			prompt = withContext;
+		}
+	}
 	if (contextText) prompt.unshift(contextResource(fresh ? "context" : "external-delta", contextText));
-	if (prompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
 	return { prompt, messageCount: context.messages.length };
 }
 
@@ -174,9 +206,15 @@ function utf8Bytes(text: string): number {
 	return Buffer.byteLength(text, "utf8");
 }
 
-/** Adapted from robertvitali's 8481e20 labelled history budgeting: drop old entries
- * first, retain active labels, then fill result bodies before older data. */
-function boundedSection(heading: string, entries: HistoryEntry[], budget: number): string {
+/** Adapted from robertvitali's 8481e20 labelled history budgeting: compact bulky
+ * older tool payloads, preserve active labels, anchor the earliest user goal, and
+ * fill recent history before older data. */
+function boundedSection(
+	heading: string,
+	entries: HistoryEntry[],
+	budget: number,
+	writeSpillover?: (content: string) => string | undefined,
+): string {
 	if (entries.length === 0) return "";
 	const full = [heading, ...entries.map((entry) => renderEntry(entry))].join(ENTRY_SEPARATOR);
 	if (utf8Bytes(full) <= budget) return full;
@@ -184,6 +222,7 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 	const firstPinned = entries.findIndex((entry) => entry.pinned);
 	const pinnedStart = firstPinned < 0 ? entries.length : firstPinned;
 	const pinned = entries.slice(pinnedStart);
+	const olderEntries = entries.slice(0, pinnedStart);
 	const rendered = pinned.map(minimalEntry);
 	const separatorBytes = utf8Bytes(ENTRY_SEPARATOR);
 	let remaining = budget - utf8Bytes(prefix) -
@@ -221,24 +260,161 @@ function boundedSection(heading: string, entries: HistoryEntry[], budget: number
 		if (pinned[index]!.toolResult) remaining -= grow(index, remaining);
 	}
 
-	const older: string[] = [];
-	for (let index = pinnedStart - 1; index >= 0; index--) {
-		const entry = entries[index]!;
-		const whole = renderEntry(entry);
-		const size = utf8Bytes(whole) + separatorBytes;
-		if (size <= remaining) {
-			older.unshift(whole);
-			remaining -= size;
-			continue;
+	const { entries: compactedOlder, compactedAny } = compactOlderToolEntries(olderEntries);
+	const costOf = (list: HistoryEntry[]): number =>
+		list.reduce((total, entry) => total + separatorBytes + utf8Bytes(renderEntry(entry)), 0);
+	let allOlderFit = costOf(compactedOlder) <= remaining;
+	const spilloverNeeded = olderEntries.length > 0 && (compactedAny || !allOlderFit);
+	let spillNoticeIncluded = false;
+	let notice: string | undefined;
+	if (spilloverNeeded && writeSpillover && remaining >= utf8Bytes(formatSpilloverNotice("")) + 1024) {
+		try {
+			const written = writeSpillover(spilloverDocument(olderEntries));
+			if (typeof written === "string" && written.trim().length > 0) {
+				const candidate = formatSpilloverNotice(written);
+				if (remaining >= utf8Bytes(candidate) + 1024) {
+					notice = candidate;
+					spillNoticeIncluded = true;
+					remaining -= separatorBytes + utf8Bytes(candidate);
+					allOlderFit = costOf(compactedOlder) <= remaining;
+				}
+			}
+		} catch {
+			// Best-effort spillover: never fail the prompt.
 		}
-		if (older.length === 0 && entry.body !== undefined) {
-			const available = remaining - separatorBytes - utf8Bytes(renderEntry(entry, ""));
-			const kept = tailUtf8(entry.body, available);
-			if (kept) older.unshift(renderEntry(entry, kept));
-		}
-		break;
 	}
-	return [prefix, ...older, ...rendered].join(ENTRY_SEPARATOR);
+
+	const older: string[] = [];
+	if (compactedOlder.length > 0 && remaining > 0) {
+		if (allOlderFit) {
+			for (const entry of compactedOlder) older.push(renderEntry(entry));
+			remaining -= costOf(compactedOlder);
+		} else {
+			let anchored = false;
+			const headUserIndex = compactedOlder.findIndex((entry) => entry.label === "## User");
+			if (remaining >= HEAD_ANCHOR_MIN_BYTES && headUserIndex >= 0) {
+				const headEntry = compactedOlder[headUserIndex]!;
+				const markerReserve = separatorBytes + utf8Bytes(omissionMarker(compactedOlder.length, spillNoticeIncluded));
+				const fullHead = renderEntry(headEntry);
+				const fullHeadCost = separatorBytes + utf8Bytes(fullHead);
+				let chosenHead: string | undefined;
+				let chosenCost = 0;
+				if (fullHeadCost + markerReserve <= remaining) {
+					chosenHead = fullHead;
+					chosenCost = fullHeadCost;
+				} else if (headEntry.body !== undefined) {
+					const headCap = Math.min(4_096, Math.floor(remaining * 0.15));
+					const keptHead = headUtf8(headEntry.body, headCap);
+					if (keptHead) {
+						const truncatedHead = renderEntry(headEntry, keptHead);
+						const cost = separatorBytes + utf8Bytes(truncatedHead);
+						if (cost + markerReserve <= remaining) {
+							chosenHead = truncatedHead;
+							chosenCost = cost;
+						}
+					}
+				}
+				if (chosenHead !== undefined) {
+					remaining -= chosenCost + markerReserve;
+					const tail: string[] = [];
+					let includedTail = 0;
+					for (let index = compactedOlder.length - 1; index > headUserIndex; index--) {
+						const entry = compactedOlder[index]!;
+						const whole = renderEntry(entry);
+						const size = separatorBytes + utf8Bytes(whole);
+						if (size <= remaining) {
+							tail.unshift(whole);
+							remaining -= size;
+							includedTail += 1;
+							continue;
+						}
+						if (tail.length === 0 && entry.body !== undefined) {
+							const available = remaining - separatorBytes - utf8Bytes(renderEntry(entry, ""));
+							const kept = tailUtf8(entry.body, available);
+							if (kept) {
+								const partial = renderEntry(entry, kept);
+								tail.unshift(partial);
+								remaining -= separatorBytes + utf8Bytes(partial);
+								includedTail += 1;
+							}
+						}
+						break;
+					}
+					anchored = true;
+					older.push(chosenHead);
+					const omittedTotal = compactedOlder.length - 1 - includedTail;
+					if (omittedTotal > 0) older.push(omissionMarker(omittedTotal, spillNoticeIncluded));
+					older.push(...tail);
+				}
+			}
+			if (!anchored) {
+				for (let index = compactedOlder.length - 1; index >= 0; index--) {
+					const entry = compactedOlder[index]!;
+					const whole = renderEntry(entry);
+					const size = separatorBytes + utf8Bytes(whole);
+					if (size <= remaining) {
+						older.unshift(whole);
+						remaining -= size;
+						continue;
+					}
+					if (older.length === 0 && entry.body !== undefined) {
+						const available = remaining - separatorBytes - utf8Bytes(renderEntry(entry, ""));
+						const kept = tailUtf8(entry.body, available);
+						if (kept) older.unshift(renderEntry(entry, kept));
+					}
+					break;
+				}
+			}
+		}
+	}
+	return [prefix, ...(notice ? [notice] : []), ...older, ...rendered].join(ENTRY_SEPARATOR);
+}
+
+function compactOlderToolEntries(entries: HistoryEntry[]): { entries: HistoryEntry[]; compactedAny: boolean } {
+	let compactedAny = false;
+	const compacted = entries.map((entry) => {
+		if (!(entry.toolResult || entry.toolCall) || entry.body === undefined) return entry;
+		const bodyBytes = utf8Bytes(entry.body);
+		if (bodyBytes <= COMPACT_OLDER_TOOL_BYTES) return entry;
+		const head = headUtf8(entry.body, COMPACT_OLDER_TOOL_HEAD_BYTES);
+		const tail = tailUtf8(entry.body, COMPACT_OLDER_TOOL_TAIL_BYTES);
+		const omitted = bodyBytes - utf8Bytes(head) - utf8Bytes(tail);
+		compactedAny = true;
+		return {
+			...entry,
+			body: `${head}\n...[omitted ${omitted} bytes from older tool output]...\n${tail}`,
+		};
+	});
+	return { entries: compacted, compactedAny };
+}
+
+function formatSpilloverNotice(spilloverPath: string): string {
+	return `Full uncompacted older history (indexed with line numbers) is saved at: ${spilloverPath}. Use read/pi_read with offset/limit only if you need exact older details.`;
+}
+
+function omissionMarker(count: number, hasSpillover: boolean): string {
+	return `[... ${count} earlier entries omitted${hasSpillover ? "; see spillover file if available" : ""} ...]`;
+}
+
+function spilloverDocument(entries: HistoryEntry[]): string {
+	const prefix = ["# Index"];
+	const rendered = entries.map((entry) => renderEntry(entry));
+	let line = prefix.length + entries.length + 2;
+	const ranges = rendered.map((text) => {
+		const lineCount = text.split("\n").length;
+		const start = line;
+		const end = start + lineCount - 1;
+		line = end + 2;
+		return { start, end };
+	});
+	const index = entries.map((entry, position) =>
+		`${position + 1}. ${oneLine(entry.label)} — L${ranges[position]!.start}-L${ranges[position]!.end}`);
+	const body: string[] = [];
+	for (let position = 0; position < rendered.length; position++) {
+		if (position > 0) body.push("");
+		for (const textLine of rendered[position]!.split("\n")) body.push(textLine);
+	}
+	return `${[...prefix, ...index, "", ...body].join("\n")}\n`;
 }
 
 function minimalEntry(entry: HistoryEntry): string {
@@ -257,6 +433,34 @@ function renderEntry(entry: HistoryEntry, body = entry.body): string {
 	for (const match of (entry.body ?? "").matchAll(/`+/gu)) longest = Math.max(longest, match[0].length);
 	const fence = "`".repeat(Math.max(3, longest + 1));
 	return `${label}\n${fence}\n${body}\n${fence}`;
+}
+
+function headUtf8(text: string, budget: number): string {
+	let end = 0;
+	while (end < text.length && budget > 0) {
+		const code = text.charCodeAt(end);
+		let bytes = 1;
+		let width = 1;
+		if (code > 0x7f) {
+			if (code <= 0x7ff) {
+				bytes = 2;
+			} else if (code >= 0xd800 && code <= 0xdbff && end + 1 < text.length) {
+				const next = text.charCodeAt(end + 1);
+				if (next >= 0xdc00 && next <= 0xdfff) {
+					bytes = 4;
+					width = 2;
+				} else {
+					bytes = 3;
+				}
+			} else {
+				bytes = 3;
+			}
+		}
+		if (bytes > budget) break;
+		budget -= bytes;
+		end += width;
+	}
+	return text.slice(0, end);
 }
 
 function tailUtf8(text: string, budget: number): string {
@@ -319,6 +523,7 @@ function formatMessage(message: Message, hasAttachments: boolean): HistoryEntry[
 			else if (block.type === "toolCall") calls.push({
 				label: `[tool call ${oneLine(block.name)} id=${oneLine(block.id)}]`,
 				body: JSON.stringify(block.arguments),
+				toolCall: true,
 			});
 		}
 		if (texts.length === 0 && calls.length === 0) return [];

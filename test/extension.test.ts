@@ -456,6 +456,65 @@ describe("extension entry point", () => {
 		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual(["Antigravity permission mode: auto-edit.", "info"]);
 		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "off", nativeWorkflows: false, disabledTools: [] });
 	});
+
+	it("configures and reports orchestrator mode via command arguments", async () => {
+		const { pi, ctx } = await load("parent");
+		const { loadConfig } = await import("../src/config.js");
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		const command = pi.commands.get("antigravity-acp")!;
+
+		expect(loadConfig().orchestratorMode).toBeUndefined();
+		await command.handler("orchestrator", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual(["Orchestrator mode: default", "info"]);
+
+		await command.handler("orchestrator invalid", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual([
+			"Usage: /antigravity-acp orchestrator [default|auto|organic|full-delegation]",
+			"warning",
+		]);
+
+		await command.handler("orchestrator organic", ctx as never);
+		expect(loadConfig().orchestratorMode).toBe("organic");
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual([
+			"Orchestrator mode saved: organic. Restart Pi to apply it.",
+			"info",
+		]);
+
+		await command.handler("orchestrator full-delegation", ctx as never);
+		expect(loadConfig().orchestratorMode).toBe("full-delegation");
+
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", "organic");
+		await command.handler("orchestrator", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual([
+			"Orchestrator mode: full-delegation (AGY_ACP_ORCHESTRATOR_MODE=organic overrides it)",
+			"info",
+		]);
+		await command.handler("orchestrator default", ctx as never);
+		expect(loadConfig().orchestratorMode).toBe("default");
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual([
+			"Orchestrator mode saved: default. Restart Pi to apply it. AGY_ACP_ORCHESTRATOR_MODE=organic overrides it.",
+			"info",
+		]);
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		await command.handler("orchestrator", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual(["Orchestrator mode: default", "info"]);
+	});
+
+	it("validates and persists orchestrator auto", async () => {
+		const { pi, ctx } = await load("parent");
+		const { loadConfig } = await import("../src/config.js");
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		const command = pi.commands.get("antigravity-acp")!;
+
+		await command.handler("orchestrator auto", ctx as never);
+		expect(loadConfig().orchestratorMode).toBe("auto");
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual([
+			"Orchestrator mode saved: auto. Follows Gentle Shell's active profile on each turn.",
+			"info",
+		]);
+		await command.handler("orchestrator", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual(["Orchestrator mode: auto", "info"]);
+	});
 });
 
 describe("live quota", () => {
@@ -579,4 +638,13 @@ describe("live quota", () => {
 
 		expect(pi.listeners.get(QUOTA_REQUEST_CHANNEL)).toHaveLength(0);
 	});
+});
+
+it("records only human message starts before custom messages become user content", async () => {
+	const { pi, ctx } = await load("tracking");
+	const { AntigravityRuntime } = await import("../src/runtime.js");
+	const note = vi.spyOn(AntigravityRuntime.prototype, "noteHumanMessage");
+	await pi.emit("message_start", { message: { role: "custom", customType: "gentle-agents.result" } }, ctx);
+	await pi.emit("message_start", { message: user("steer") }, ctx);
+	expect(note).toHaveBeenCalledExactlyOnceWith("tracking", user("steer"));
 });

@@ -1,20 +1,23 @@
-import { isContextOverflow, isRetryableAssistantError, normalizeContext, type Context, type Model } from "@earendil-works/pi-ai";
+import { isContextOverflow, isRetryableAssistantError, normalizeContext, type Context, type Model, type Tool } from "@earendil-works/pi-ai";
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
-import { randomUUID } from "node:crypto";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
 import { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND } from "../src/runtime.js";
-import type { PermissionMode } from "../src/config.js";
+import { saveOrchestratorMode, savePermissionMode, type PermissionMode } from "../src/config.js";
 import type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 import type { PiEventWriter } from "../src/stream/pi-events.js";
+import { buildPromptParts } from "../src/stream/context.js";
 import { piToolFingerprint, PiMcpBridge } from "../src/mcp/bridge.js";
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
@@ -44,7 +47,8 @@ function setup(
 	}, mode, store, runtimeOptions);
 	runtimes.push(runtime);
 	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
-		method: string; prompt?: unknown; mode?: string; sessionId?: string; pid?: number;
+		method: string; prompt?: unknown; params?: { _meta?: { antigravity?: Record<string, unknown> } };
+		mode?: string; sessionId?: string; pid?: number;
 	});
 	return { root, runtime, connections, entries };
 }
@@ -531,6 +535,45 @@ describe("instruction updates during continuations", () => {
 		const message = await drain(runtime.stream(model, { systemPrompt: "π".repeat(100_000), messages: [user("hello")] }));
 		expect(message.errorMessage).toContain("system instructions exceed");
 		expect(connections).toHaveLength(0);
+	});
+});
+
+describe("mid-turn prefix rewrite during continuations", () => {
+	it.each([false, true])("rebuilds after mid-turn compaction during a Pi tool continuation (restart=%s)", async (restart) => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const firstRuntime = setup(undefined, "yolo", store);
+		const options = { sessionId: "compact-tool", apiKey: "test-key" };
+		const older = user("older context", 0);
+		const olderReply = await drain(firstRuntime.runtime.stream(model, normalizeContext({ tools, messages: [older] }), options));
+		expect(olderReply.stopReason).toBe("stop");
+		expect(store.get("compact-tool")).toBeDefined();
+
+		const first = await drain(firstRuntime.runtime.stream(model, normalizeContext({ tools, messages: [older, olderReply, user("use bridge usage", 1)] }), options));
+		expect(first.usage.totalTokens).toBe(1000);
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing call");
+
+		const compacted = normalizeContext({ tools, messages: [
+			user("COMPACTION_SUMMARY", 0),
+			first,
+			{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "completed" }], isError: false, timestamp: 2 },
+		] });
+		const second = await drain(firstRuntime.runtime.stream(model, compacted, options));
+		expect(second.stopReason).toBe("stop");
+		expect(second.usage.totalTokens).toBe(0);
+		expect(second.usage.input).toBe(0);
+		expect(store.get("compact-tool")).toBeUndefined();
+
+		const next = restart ? setup(undefined, "yolo", store) : firstRuntime;
+		if (restart) await firstRuntime.runtime.close();
+		const third = await drain(next.runtime.stream(model, normalizeContext({ tools, messages: [...compacted.messages, second, user("next", 4)] }), options));
+		expect(third.stopReason).toBe("stop");
+		expect(third.usage.totalTokens).toBeGreaterThan(0);
+		const prompts = next.entries().filter((entry) => entry.method === "session/prompt");
+		expect(JSON.stringify(prompts.at(-1)?.prompt)).toContain("COMPACTION_SUMMARY");
+		if (restart) expect(next.entries().some((entry) => entry.method === "session/resume" || entry.method === "session/load")).toBe(false);
+		else expect(firstRuntime.connections).toHaveLength(2);
 	});
 });
 
@@ -1042,6 +1085,173 @@ describe("context handoff transport", () => {
 	});
 });
 
+describe("conversation-first context spillover", () => {
+	afterEach(() => { vi.unstubAllEnvs(); });
+
+	function isolatedSpillEnvironment() {
+		const homeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "acp-spill-home-"));
+		roots.push(homeRoot);
+		const home = path.join(homeRoot, "home");
+		const agentDir = path.join(home, ".pi", "agent");
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+		return {
+			agentDir,
+			spillDir: path.join(agentDir, "antigravity-acp-provider", "context-spill"),
+		};
+	}
+
+	function overflowingSpillContext(): Context {
+		return normalizeContext({ messages: [
+			{ role: "user", content: "SPILL_GOAL_TURN", timestamp: 1 },
+			{ role: "assistant", content: [
+				{ type: "text", text: "SPILL_ASSISTANT_TEXT" },
+				{ type: "toolCall", id: "spill-call", name: "read", arguments: { path: "x".repeat(1_000) } },
+			], api: model.api, provider: "other-provider", model: "other",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "toolUse", timestamp: 2 },
+			{ role: "toolResult", toolCallId: "spill-call", toolName: "read",
+				content: [{ type: "text", text: "SPILL_RESULT_HEAD" + "R".repeat(200_000) + "SPILL_RESULT_END" }], isError: false, timestamp: 3 },
+			{ role: "assistant", content: [{ type: "text", text: "SPILL_WRAP_UP" }], api: model.api, provider: "other-provider", model: "other",
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 4 },
+			{ role: "user", content: "SPILL_CURRENT_REQUEST", timestamp: 5 },
+		] });
+	}
+
+	it("writes a private indexed spillover for fresh overflowing history, preserves warm fingerprints, and removes it on closeSession", async () => {
+		const { spillDir } = isolatedSpillEnvironment();
+		const { runtime, entries } = setup();
+		const context = overflowingSpillContext();
+		const first = await drain(runtime.stream(model, context, { sessionId: "spill-session", apiKey: "test-key" }));
+		expect(first.stopReason).toBe("stop");
+
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(1);
+		const prompt = prompts[0]!.prompt as Array<{ type: string; text?: string; resource?: { text?: string } }>;
+		const reconstruction = prompt[0]!.resource!.text!;
+		const match = /is saved at: (.*?)\. Use read\/pi_read/u.exec(reconstruction);
+		expect(match?.[1]).toBeTruthy();
+		const spillPath = match![1]!;
+		const expectedName = path.basename(spillPath);
+		expect(expectedName).toMatch(/^[0-9a-f]{32}\.md$/u);
+		expect(fs.readdirSync(spillDir)).toEqual([expectedName]);
+		expect(fs.statSync(spillPath).mode & 0o777).toBe(0o600);
+		expect(reconstruction).toContain("SPILL_GOAL_TURN");
+		expect(reconstruction).toContain("SPILL_ASSISTANT_TEXT");
+		expect(reconstruction).toContain("SPILL_WRAP_UP");
+		expect(reconstruction).toContain("SPILL_RESULT_END");
+		expect(reconstruction).not.toContain("R".repeat(1_000));
+		expect(reconstruction).toContain(`is saved at: ${spillPath}.`);
+		expect(prompt.reduce((sum, block) => sum + Buffer.byteLength(block.resource?.text ?? block.text ?? ""), 0)).toBeLessThanOrEqual(180_000);
+		const doc = fs.readFileSync(spillPath, "utf8");
+		expect(doc).toContain("# Index");
+		expect(doc).toContain("SPILL_RESULT_HEAD");
+		expect(doc).toContain("R".repeat(200_000));
+		expect(doc).toContain("x".repeat(1_000));
+		// The original context is never mutated by spillover budgeting.
+		expect(context.messages[2]).toMatchObject({ role: "toolResult",
+			content: [{ type: "text", text: "SPILL_RESULT_HEAD" + "R".repeat(200_000) + "SPILL_RESULT_END" }] });
+
+		const second = await drain(runtime.stream(model, { messages: [...context.messages, first] }, { sessionId: "spill-session", apiKey: "test-key" }));
+		expect(second.stopReason).toBe("stop");
+		expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(1);
+		const warmPrompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(warmPrompts).toHaveLength(2);
+		expect(JSON.stringify(warmPrompts[1]!.prompt)).not.toContain("SPILL_GOAL_TURN");
+		expect(fs.readdirSync(spillDir)).toEqual([expectedName]);
+
+		await runtime.closeSession("spill-session");
+		expect(fs.existsSync(spillPath)).toBe(false);
+		expect(fs.readdirSync(spillDir)).toEqual([]);
+	});
+
+	it("removes spillover files for ephemeral bindings when their turn finishes", async () => {
+		const { spillDir } = isolatedSpillEnvironment();
+		const { runtime, entries } = setup();
+		const message = await drain(runtime.stream(model, overflowingSpillContext(), { apiKey: "test-key" }));
+		expect(message.stopReason).toBe("stop");
+		const prompt = entries().find((entry) => entry.method === "session/prompt")!.prompt as Array<{ type: string; resource?: { text?: string } }>;
+		const reconstruction = prompt[0]!.resource!.text!;
+		expect(reconstruction).toContain("context-spill");
+		await vi.waitFor(() => expect(fs.existsSync(spillDir) ? fs.readdirSync(spillDir) : []).toEqual([]));
+		await runtime.close();
+		expect(fs.existsSync(spillDir) ? fs.readdirSync(spillDir) : []).toEqual([]);
+	});
+
+	it("does not create spillover files without overflow or while closing bindings", async () => {
+		const { spillDir } = isolatedSpillEnvironment();
+		const { runtime } = setup();
+		const message = await turn(runtime, [user("SPILL_SMALL_TURN")], "spill-small");
+		expect(message.stopReason).toBe("stop");
+		expect(fs.existsSync(spillDir)).toBe(false);
+		await runtime.close();
+		expect(fs.existsSync(spillDir)).toBe(false);
+	});
+
+	it("scopes spillover files per binding instance even when pi and ACP session IDs are reused", async () => {
+		const { spillDir } = isolatedSpillEnvironment();
+		const oldFixture = setup();
+		const replacementFixture = setup();
+		const oldResponse = await drain(oldFixture.runtime.stream(model, overflowingSpillContext(), { sessionId: "shared-spill", apiKey: "test-key" }));
+		const replacementResponse = await drain(replacementFixture.runtime.stream(model, overflowingSpillContext(), { sessionId: "shared-spill", apiKey: "test-key" }));
+		expect(oldResponse.stopReason).toBe("stop");
+		expect(replacementResponse.stopReason).toBe("stop");
+		const oldPromptEntry = oldFixture.entries().find((entry) => entry.method === "session/prompt")!;
+		const replacementPromptEntry = replacementFixture.entries().find((entry) => entry.method === "session/prompt")!;
+		expect(oldPromptEntry.sessionId).toBeTruthy();
+		expect(replacementPromptEntry.sessionId).toBe(oldPromptEntry.sessionId);
+		const oldPrompt = oldPromptEntry.prompt as Array<{ resource?: { text?: string } }>;
+		const replacementPrompt = replacementPromptEntry.prompt as Array<{ resource?: { text?: string } }>;
+		const oldPath = /is saved at: (.*?)\. Use read\/pi_read/u.exec(oldPrompt[0]!.resource!.text!)?.[1];
+		const replacementPath = /is saved at: (.*?)\. Use read\/pi_read/u.exec(replacementPrompt[0]!.resource!.text!)?.[1];
+		expect(oldPath).toBeTruthy();
+		expect(replacementPath).toBeTruthy();
+		expect(oldPath).not.toBe(replacementPath);
+		expect(fs.existsSync(oldPath!)).toBe(true);
+		expect(fs.existsSync(replacementPath!)).toBe(true);
+		expect(fs.readdirSync(spillDir).sort()).toEqual([path.basename(oldPath!), path.basename(replacementPath!)].sort());
+
+		await oldFixture.runtime.closeSession("shared-spill");
+		expect(fs.existsSync(oldPath!)).toBe(false);
+		expect(fs.existsSync(replacementPath!)).toBe(true);
+		expect(fs.readdirSync(spillDir)).toEqual([path.basename(replacementPath!)]);
+
+		await replacementFixture.runtime.closeSession("shared-spill");
+		expect(fs.existsSync(replacementPath!)).toBe(false);
+		expect(fs.readdirSync(spillDir)).toEqual([]);
+	});
+
+	it("removes spillover files for ephemeral bindings that experienced steering", async () => {
+		const { spillDir } = isolatedSpillEnvironment();
+		const { runtime, entries } = setup();
+		const context = overflowingSpillContext();
+		const request = user("use bridge", 6);
+		const first = await drain(runtime.stream(model, { tools, messages: [...context.messages, request] }, { apiKey: "test-key" }));
+		expect(first.stopReason).toBe("toolUse");
+		expect((await runtime.snapshot()).bindings).toBe(1);
+		const firstPrompt = entries().find((entry) => entry.method === "session/prompt")!.prompt as Array<{ resource?: { text?: string } }>;
+		const spillPath = /is saved at: (.*?)\. Use read\/pi_read/u.exec(firstPrompt[0]!.resource!.text!)?.[1];
+		expect(spillPath).toBeTruthy();
+		expect(fs.existsSync(spillPath!)).toBe(true);
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing tool call");
+		const toolResult: Context["messages"][number] = {
+			role: "toolResult", toolCallId: call.id, toolName: call.name,
+			content: [{ type: "text", text: "Pi result" }], isError: false, timestamp: 7,
+		};
+		const response = await drain(runtime.stream(model, { tools, messages: [
+			...context.messages, request, first, toolResult, user("Summarize instead.", 8),
+		] }, { apiKey: "test-key" }));
+		expect(response.stopReason).toBe("stop");
+		expect(entries().some((entry) => entry.method === "session/cancel")).toBe(true);
+		await vi.waitFor(async () => {
+			expect((await runtime.snapshot()).bindings).toBe(0);
+			expect(fs.existsSync(spillDir) ? fs.readdirSync(spillDir) : []).toEqual([]);
+		});
+	});
+});
+
 describe("tool projection diagnostics", () => {
 	it("reports tools omitted during projection", async () => {
 		const { runtime } = setup();
@@ -1526,5 +1736,574 @@ describe("closed connection eviction and retry recovery", () => {
 				text: "Continue the current Pi user request already given in this session. Incorporate the latest tool results without repeating completed tool actions.",
 			},
 		]);
+	});
+});
+
+it("rejects drifted history before attempting resume or load", async () => {
+	const store = new AcpSessionStore(path.join(setup().root, "sessions.json"));
+	const initial = setup(undefined, "default", store);
+	await turn(initial.runtime, [user("original")]);
+	await initial.runtime.close();
+	const next = setup(undefined, "default", store);
+	expect(store.get("safety")).toBeDefined();
+	expect((await turn(next.runtime, [user("rewritten")])).stopReason).toBe("stop");
+	expect(next.entries().filter((e) => e.method === "session/new")).toHaveLength(1);
+	expect(next.entries().filter((e) => /session\/(resume|load)/.test(e.method))).toEqual([]);
+});
+
+it("keeps Pi instructions in the fresh prompt while eagerly registering pi-bridge without systemPrompt.append", async () => {
+	const { runtime, entries } = setup("modern-meta");
+	await drain(runtime.stream(model, { tools, systemPrompt: "specific rules", messages: [user("hello")] }, { sessionId: "modern" }));
+	const antigravity = entries().find((entry) => entry.method === "session/new")?.params?._meta?.antigravity;
+	expect(antigravity?.eagerMcpServers).toEqual(["pi-bridge"]);
+	expect(antigravity).not.toHaveProperty("systemPrompt");
+	const prompt = entries().find((entry) => entry.method === "session/prompt")?.prompt as Array<{
+		type: string; resource?: { text?: string };
+	}>;
+	const instructions = prompt.find((block) => block.type === "resource" && block.resource?.text?.startsWith("# Pi session instructions"));
+	expect(instructions?.resource?.text).toContain("specific rules");
+	expect(JSON.stringify(prompt)).not.toContain("Pi bridged MCP tool parameters");
+});
+
+it.each(["tracked", "resumed", "human"])("distinguishes converted extension results from human steering (%s)", async (scenario) => {
+	const human = scenario === "human";
+	const { runtime, entries } = setup();
+	const options = { sessionId: "guard" };
+	const start = { role: "user" as const, content: "use bridge", timestamp: 1 };
+	if (scenario === "resumed") runtime.enableHumanMessageTracking(options.sessionId);
+	else runtime.noteHumanMessage(options.sessionId, start);
+	const first = await drain(runtime.stream(model, { tools, messages: [start] }, options));
+	const call = first.content.find((block) => block.type === "toolCall");
+	if (!call) throw new Error("missing call");
+	const trailing = { role: "user" as const, content: "latest result", timestamp: 9 };
+	if (human) runtime.noteHumanMessage(options.sessionId, trailing);
+	const second = await drain(runtime.stream(model, { tools, messages: [start, first, {
+		role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "finished" }], isError: false, timestamp: 2,
+	}, ...Array.from({ length: 5 }, (_, i) => user(human ? "notice" : "😀".repeat(12000), i + 3)), trailing] }, options));
+	expect(second.stopReason).toBe("stop");
+	expect(entries().some((e) => e.method === "session/cancel")).toBe(human);
+	const prompts = entries().filter((e) => e.method === "session/prompt");
+	expect(prompts).toHaveLength(2);
+	expect(JSON.stringify(prompts[1]?.prompt)).toContain("latest result");
+	if (!human) expect(Buffer.byteLength((prompts[1]?.prompt as { text: string }[]).map((b) => b.text).join(""))).toBeLessThanOrEqual(180000);
+});
+
+it("keeps deferred notices across sequential parked calls in one ACP prompt", async () => {
+	const { runtime, entries } = setup();
+	const options = { sessionId: "sequential" };
+	const start = { role: "user" as const, content: "use bridge sequential", timestamp: 1 };
+	runtime.noteHumanMessage(options.sessionId, start);
+	const messages: Context["messages"] = [start];
+	for (const notice of ["notice one", "notice two"]) {
+		const reply = await drain(runtime.stream(model, { tools, messages: [...messages] }, options));
+		const call = reply.content.find((block) => block.type === "toolCall");
+		if (!call) throw new Error("missing call");
+		messages.push(reply, { role: "toolResult", toolCallId: call.id, toolName: call.name,
+			content: [{ type: "text", text: "completed" }], isError: false, timestamp: 2 }, user(notice));
+	}
+	expect((await drain(runtime.stream(model, { tools, messages }, options))).stopReason).toBe("stop");
+	const prompts = entries().filter((e) => e.method === "session/prompt");
+	expect(prompts).toHaveLength(2);
+	expect(JSON.stringify(prompts[1]?.prompt)).toContain("notice one");
+	expect(JSON.stringify(prompts[1]?.prompt)).toContain("notice two");
+	expect(JSON.stringify(prompts[1]?.prompt)).not.toContain("completed");
+});
+
+it("forwards eager metadata for resume and load without systemPrompt.append", async () => {
+	const { runtime, connections, entries } = setup("modern-meta");
+	await turn(runtime, [user("hello")]);
+	const acp = connections[0]!;
+	const server = { type: "http" as const, name: "pi-bridge", url: "http://localhost", headers: [] };
+	await acp.resumeSession("saved", process.cwd(), [server]);
+	await acp.loadSession("saved", process.cwd(), [server]);
+	await acp.newSession(process.cwd(), undefined, [{ ...server, name: "other" }]);
+	for (const method of ["resume", "load"]) {
+		const antigravity = entries().find((entry) => entry.method === "session/" + method)?.params?._meta?.antigravity;
+		expect(antigravity?.eagerMcpServers).toEqual(["pi-bridge"]);
+		expect(antigravity).not.toHaveProperty("systemPrompt");
+	}
+	expect(entries().at(-1)).not.toHaveProperty("params._meta.antigravity.eagerMcpServers");
+});
+
+it.each([false, true])("stops the deferred cursor before trailing results (notice=%s)", (notice) => {
+	const messages: Context["messages"] = [user("seen"), ...(notice ? [user("notice")] : []), {
+		role: "toolResult", toolCallId: "later", toolName: "echo", content: [], timestamp: 3, isError: false,
+	}];
+	const parts = buildPromptParts({ messages }, false, 1, undefined, undefined, { extensionDelta: true });
+	expect(parts.messageCount).toBe(notice ? 2 : 1);
+	if (notice) expect(JSON.stringify(parts.prompt)).toContain("notice");
+	else expect(parts.prompt).toEqual([]);
+});
+
+it("refuses an empty legacy mode reply without server confirmation", async () => {
+	const { runtime, entries } = setup("silent-mode", "yolo");
+	expect((await turn(runtime, [user("hello")])).errorMessage).toContain("did not confirm the requested permission mode");
+	expect(entries().some((e) => e.method === "session/prompt")).toBe(false);
+});
+
+it("preserves the saved cursor when a second parked call replaces a deferred notice", async () => {
+	const store = new AcpSessionStore(path.join(setup().root, "sessions.json"));
+	const { runtime, entries } = setup(undefined, "yolo", store);
+	const options = { sessionId: "empty-delta" };
+	runtime.enableHumanMessageTracking(options.sessionId);
+	const messages: Context["messages"] = [user("use bridge sequential")];
+	const send = () => drain(runtime.stream(model, { tools, messages: [...messages] }, options));
+	const answer = async (text: string) => {
+		const reply = await send();
+		const call = reply.content.find((block) => block.type === "toolCall");
+		if (!call) throw new Error("missing call");
+		messages.push(reply, { role: "toolResult", toolCallId: call.id, toolName: call.name,
+			content: [{ type: "text", text }], isError: false, timestamp: 2 });
+	};
+	await answer("first result");
+	const start = messages.length;
+	messages.push(user("temporary notice"));
+	await answer("second result");
+	const saved = store.get(options.sessionId);
+	expect(saved?.messageCount).toBe(normalizeContext({ tools, messages: messages.slice(0, start) }).messages.length);
+	messages.splice(start, 1);
+	const final = await send();
+	expect(final.rawStopReason).toBe("end_turn");
+	const prompts = () => entries().filter((e) => e.method === "session/prompt");
+	expect(prompts()).toHaveLength(1);
+	expect(store.get(options.sessionId)).toMatchObject({
+		messageCount: saved?.messageCount, historyFingerprint: saved?.historyFingerprint,
+	});
+	messages.push(final, user("next"));
+	expect((await send()).stopReason).toBe("stop");
+	expect(prompts()).toHaveLength(2);
+	const replay = JSON.stringify(prompts()[1]?.prompt);
+	expect(replay).toContain("second result");
+	expect(replay).not.toContain("first result");
+});
+
+describe("full-delegation bridge restriction", () => {
+	const bridgeTools: Tool[] = ["read", "echo", "write", "edit", "bash", "bash_background", "codemode", "subagent_run"].map((name) => ({
+		name,
+		description: `Tool ${name}`,
+		parameters: Type.Object({}),
+	}));
+	const mutatingOmissions = ["write", "edit", "bash", "bash_background", "codemode"].map((name) => ({
+		name,
+		reason: "mutating tool excluded in full-delegation mode",
+	}));
+
+	afterEach(() => { vi.unstubAllEnvs(); });
+
+	async function startBridge(mode: string | undefined, child: string) {
+		const geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-orchestrator-profile-"));
+		roots.push(geminiDir);
+		vi.stubEnv("AGY_ACP_CLI", process.execPath);
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", geminiDir);
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", mode ?? "");
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", child);
+		const fixture = setup("modern-meta");
+		const first = await drain(
+			fixture.runtime.stream(model, { tools: bridgeTools, messages: [user("hello")] }, { sessionId: "bridge-tools", apiKey: "test-key" }),
+		);
+		expect(first.stopReason).toBe("stop");
+		const sessionNew = fixture.entries().find((entry) => entry.method === "session/new") as unknown as {
+			params?: {
+				_meta?: { antigravity?: { eagerMcpServers?: string[] } };
+				mcpServers?: Array<{ type: string; name: string; url: string; headers: Array<{ name: string; value: string }> }>;
+			};
+		};
+		const mcpServers = sessionNew?.params?.mcpServers ?? [];
+		async function listCatalog(name: string): Promise<string[]> {
+			const server = mcpServers.find((candidate) => candidate.name === name && candidate.type === "http");
+			if (!server) throw new Error(`missing ${name} server`);
+			const client = new Client({ name: `runtime-${name}-test`, version: "1" }, { capabilities: {} });
+			const headers = Object.fromEntries(server.headers.map(({ name: headerName, value }) => [headerName, value]));
+			const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } });
+			try {
+				await client.connect(transport as Parameters<typeof client.connect>[0]);
+				return (await client.listTools()).tools.map((tool) => tool.name);
+			} finally {
+				await client.close();
+			}
+		}
+		const catalog = await listCatalog("pi-bridge");
+		const extraCatalog = mcpServers.some((server) => server.name === "pi-ext") ? await listCatalog("pi-ext") : [];
+		const snapshot = await fixture.runtime.snapshot();
+		return {
+			catalog,
+			extraCatalog,
+			serverNames: mcpServers.map((server) => server.name),
+			eagerMcpServers: sessionNew?.params?._meta?.antigravity?.eagerMcpServers,
+			omitted: snapshot.processes[0]?.omittedTools ?? [],
+		};
+	}
+
+	it("omits mutating Pi tools and keeps non-safe tools on lazy pi-ext", async () => {
+		const { catalog, extraCatalog, serverNames, eagerMcpServers, omitted } = await startBridge("full-delegation", "");
+		expect(omitted).toEqual(mutatingOmissions);
+		expect(catalog).toEqual(["pi_read", "pi_subagent_run"]);
+		expect(extraCatalog).toEqual(["pi_echo"]);
+		expect(serverNames).toEqual(["pi-bridge", "pi-ext"]);
+		expect(eagerMcpServers).toEqual(["pi-bridge"]);
+	});
+
+	it.each([
+		["organic parent", "organic", ""],
+		["default parent", undefined, ""],
+		["full-delegation child", "full-delegation", "1"],
+	] as const)("keeps mutating Pi tools exposed for %s", async (_label, mode, child) => {
+		const { catalog, extraCatalog, serverNames, eagerMcpServers, omitted } = await startBridge(mode, child);
+		expect(omitted).toEqual([]);
+		expect(catalog).toEqual(["pi_read", "pi_echo", "pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_codemode", "pi_subagent_run"]);
+		expect(extraCatalog).toEqual([]);
+		expect(serverNames).toEqual(["pi-bridge"]);
+		expect(eagerMcpServers).toEqual(["pi-bridge"]);
+	});
+});
+
+describe("live orchestrator auto profile switching", () => {
+	const fullMarker = "You are a COORDINATOR in full delegation mode:";
+	const organicMarker = "You are a COORDINATOR who executes understood work inline.";
+	const bridgeTools: Tool[] = ["read", "echo", "write", "edit", "bash", "bash_background", "codemode", "subagent_run"].map((name) => ({
+		name,
+		description: `Tool ${name}`,
+		parameters: Type.Object({}),
+	}));
+	const mutatingOmissions = ["write", "edit", "bash", "bash_background", "codemode"].map((name) => ({
+		name,
+		reason: "mutating tool excluded in full-delegation mode",
+	}));
+	const allBridgeTools = ["pi_read", "pi_echo", "pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_codemode", "pi_subagent_run"];
+
+	afterEach(() => { vi.unstubAllEnvs(); });
+
+	it("rotates native bindings when the trusted profile marker changes mid-session", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "acp-auto-live-switch-")));
+		roots.push(root);
+		vi.stubEnv("HOME", root);
+		vi.stubEnv("PI_CODING_AGENT_DIR", path.join(root, "pi"));
+		vi.stubEnv("GENTLE_PI_CONFIG_HOME", path.join(root, "gentle-ai"));
+		vi.stubEnv("GENTLE_SHELL_CONFIG_HOME", path.join(root, "gentle-shell"));
+		vi.stubEnv("GENTLE_PI_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+		vi.stubEnv("AGY_ACP_APP_DATA_DIR", undefined);
+		vi.stubEnv("AGY_ACP_FORCE_FILE_STORAGE", undefined);
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("AGY_ACP_CLI", process.execPath);
+		saveOrchestratorMode("auto");
+
+		const log = path.join(root, "calls.jsonl");
+		fs.writeFileSync(log, "");
+		const nativeLaunches: Array<{ command: string; args: string[] } | undefined> = [];
+		const runtime = new AntigravityRuntime((options) => {
+			nativeLaunches.push(options.nativeCli);
+			return new AntigravityAcpConnection({
+				...options,
+				command: process.execPath,
+				args: [fakeAgent, "modern-meta"],
+				env: { ...options.env, FAKE_AGENT_LOG_FILE: log },
+			});
+		}, "yolo");
+		runtimes.push(runtime);
+		const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
+			method: string;
+			params?: {
+				mcpServers?: Array<{
+					type: string;
+					name: string;
+					url: string;
+					headers: Array<{ name: string; value: string }>;
+				}>;
+			};
+		});
+		const sessionNews = () => entries().filter((entry) => entry.method === "session/new");
+		const listCatalog = async (index: number, name: string): Promise<string[]> => {
+			const mcpServers = sessionNews()[index]?.params?.mcpServers ?? [];
+			const server = mcpServers.find((candidate) => candidate.name === name && candidate.type === "http");
+			if (!server) throw new Error(`missing ${name} server for binding ${index}`);
+			const client = new Client({ name: `runtime-live-${name}-test`, version: "1" }, { capabilities: {} });
+			const headers = Object.fromEntries(server.headers.map(({ name: headerName, value }) => [headerName, value]));
+			const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } });
+			try {
+				await client.connect(transport as Parameters<typeof client.connect>[0]);
+				return (await client.listTools()).tools.map((tool) => tool.name);
+			} finally {
+				await client.close();
+			}
+		};
+
+		const sessionId = "live-profile-switch";
+		const messages: Context["messages"] = [user("hello")];
+		const send = async (systemPrompt: string) => {
+			const reply = await drain(runtime.stream(model, { systemPrompt, tools: bridgeTools, messages: [...messages] }, { sessionId }));
+			expect(reply.stopReason).toBe("stop");
+			messages.push(reply, user(`next ${messages.length}`, messages.length + 1));
+			return reply;
+		};
+
+		await send(fullMarker);
+		const managedDir = path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation");
+		expect(nativeLaunches[0]).toEqual({
+			command: process.execPath,
+			args: ["acp", "--gemini-dir", managedDir, "--app-data-dir", "antigravity-acp"],
+		});
+		let snapshot = await runtime.snapshot();
+		expect(snapshot.processes).toHaveLength(1);
+		expect(snapshot.processes[0]).toMatchObject({ confirmedPermissionMode: "default", omittedTools: mutatingOmissions });
+		expect(await listCatalog(0, "pi-bridge")).toEqual(["pi_read", "pi_subagent_run"]);
+		expect(sessionNews()).toHaveLength(1);
+
+		await send(organicMarker);
+		expect(nativeLaunches).toHaveLength(2);
+		expect(nativeLaunches[1]?.args[0]).toBe("acp");
+		expect(nativeLaunches[1]?.args).not.toContain("--gemini-dir");
+		snapshot = await runtime.snapshot();
+		expect(snapshot.processes).toHaveLength(1);
+		expect(snapshot.processes[0]).toMatchObject({ confirmedPermissionMode: "yolo", omittedTools: [] });
+		expect(await listCatalog(1, "pi-bridge")).toEqual(allBridgeTools);
+		expect(sessionNews()).toHaveLength(2);
+
+		await send(fullMarker);
+		expect(nativeLaunches).toHaveLength(3);
+		expect(nativeLaunches[2]).toEqual(nativeLaunches[0]);
+		snapshot = await runtime.snapshot();
+		expect(snapshot.processes).toHaveLength(1);
+		expect(snapshot.processes[0]).toMatchObject({ confirmedPermissionMode: "default", omittedTools: mutatingOmissions });
+		expect(await listCatalog(2, "pi-bridge")).toEqual(["pi_read", "pi_subagent_run"]);
+		expect(sessionNews()).toHaveLength(3);
+	});
+
+	it("reports and keeps marker-resolved full-delegation permission mode stable", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "acp-auto-permission-")));
+		roots.push(root);
+		vi.stubEnv("HOME", root);
+		vi.stubEnv("PI_CODING_AGENT_DIR", path.join(root, "pi"));
+		vi.stubEnv("GENTLE_PI_CONFIG_HOME", path.join(root, "gentle-ai"));
+		vi.stubEnv("GENTLE_SHELL_CONFIG_HOME", path.join(root, "gentle-shell"));
+		vi.stubEnv("GENTLE_PI_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+		vi.stubEnv("AGY_ACP_APP_DATA_DIR", undefined);
+		vi.stubEnv("AGY_ACP_FORCE_FILE_STORAGE", undefined);
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("AGY_ACP_CLI", process.execPath);
+		saveOrchestratorMode("auto");
+		savePermissionMode("yolo");
+
+		const log = path.join(root, "calls.jsonl");
+		fs.writeFileSync(log, "");
+		const nativeLaunches: Array<{ command: string; args: string[] } | undefined> = [];
+		const runtime = new AntigravityRuntime((options) => {
+			nativeLaunches.push(options.nativeCli);
+			return new AntigravityAcpConnection({
+				...options,
+				command: process.execPath,
+				args: [fakeAgent, "modern-meta"],
+				env: { ...options.env, FAKE_AGENT_LOG_FILE: log },
+			});
+		}, "yolo");
+		runtimes.push(runtime);
+		const sessionNews = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
+			.map((line) => JSON.parse(line) as { method: string })
+			.filter((entry) => entry.method === "session/new");
+		const messages: Context["messages"] = [user("hello")];
+		const send = async (systemPrompt: string) => {
+			const reply = await drain(runtime.stream(model, { systemPrompt, messages: [...messages] }, { sessionId: "permission-report" }));
+			expect(reply.stopReason).toBe("stop");
+			messages.push(reply, user(`next ${messages.length}`, messages.length + 1));
+			return reply;
+		};
+
+		await send(fullMarker);
+		const initial = await runtime.snapshot();
+		expect(initial.processes[0]).toMatchObject({ confirmedPermissionMode: "default" });
+		expect(runtime.getPermissionMode()).toBe("default");
+		expect(initial.permissionMode).toBe("default");
+		const pid = initial.processes[0]?.pid;
+		const launchCount = nativeLaunches.length;
+
+		await runtime.setPermissionMode("yolo");
+		const afterModeChange = await runtime.snapshot();
+		expect(afterModeChange.processes).toHaveLength(1);
+		expect(afterModeChange.processes[0]).toMatchObject({ confirmedPermissionMode: "default", alive: true });
+		expect(afterModeChange.processes[0]?.pid).toBe(pid);
+		expect(nativeLaunches).toHaveLength(launchCount);
+		expect(sessionNews()).toHaveLength(1);
+		expect(runtime.getPermissionMode()).toBe("default");
+		expect(afterModeChange.permissionMode).toBe("default");
+
+		await send(organicMarker);
+		const organic = await runtime.snapshot();
+		expect(organic.processes[0]).toMatchObject({ confirmedPermissionMode: "yolo" });
+		expect(runtime.getPermissionMode()).toBe("yolo");
+		expect(organic.permissionMode).toBe("yolo");
+	});
+});
+
+describe("deferred follow-up limits", () => {
+	beforeEach(() => {
+		const configRoot = fs.mkdtempSync(path.join(os.tmpdir(), "acp-deferred-config-"));
+		roots.push(configRoot);
+		vi.stubEnv("PI_CODING_AGENT_DIR", configRoot);
+		vi.stubEnv("HOME", configRoot);
+		vi.stubEnv("AGY_ACP_CLI", undefined);
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+	});
+	afterEach(() => { vi.unstubAllEnvs(); });
+
+	function createDeferredBinding(sessionId: string, connection: unknown): Record<string, unknown> {
+		const emptyFingerprint = createHash("sha256").update("").digest("hex");
+		return {
+			features: { eager: true },
+			key: `sid:${sessionId}`,
+			credentialId: "ambient",
+			cwd: process.cwd(),
+			connection,
+			initialize: { agentCapabilities: { promptCapabilities: { image: false, embeddedContext: false } } },
+			session: { sessionId: "acp-deferred" },
+			mode: "default",
+			modeId: "default",
+			pendingMode: undefined,
+			instructionsFingerprint: undefined,
+			needsReconstruction: false,
+			staleContextUsage: false,
+			modelId: model.id,
+			messageCount: 0,
+			historyFingerprint: emptyFingerprint,
+			expectedAssistantFingerprint: undefined,
+			pendingContextCount: 0,
+			pendingContextFingerprint: emptyFingerprint,
+			writer: undefined,
+			permission: undefined,
+			pendingTools: new Map(),
+			contextUsed: undefined,
+			inferences: 0,
+			toolBatchTimer: undefined,
+			bridge: undefined,
+			mcpHttp: true,
+			toolFingerprint: piToolFingerprint([]),
+			omittedTools: [],
+			turnCompletion: undefined,
+			steering: undefined,
+			abortRequested: false,
+			piSessionId: sessionId,
+			restored: false,
+			lastUsedAt: Date.now(),
+			lastUsedSeq: 1,
+		};
+	}
+
+	it("caps deferred follow-ups, preserves the last submitted cursor, and adapts prompts to capabilities", async () => {
+		const { runtime } = setup(undefined, "default");
+		const sessionId = "deferred-cap";
+		const base = user("base");
+		const notice = (index: number) => user(`notice ${index}`, index + 2);
+		const imageNotice = {
+			role: "user" as const,
+			content: [{ type: "text" as const, text: "notice 1" }, toolImage],
+			timestamp: 3,
+		} as unknown as Context["messages"][number];
+		const prompts: unknown[] = [];
+		let promptCalls = 0;
+		let queueFollowUps = true;
+		let binding: Record<string, unknown> = {};
+		const connection = {
+			closed: false,
+			process: { alive: true },
+			getSessionState: () => ({
+				modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] },
+			}),
+			prompt: vi.fn(async (request: { sessionId: string; prompt: unknown[] }) => {
+				const call = promptCalls++;
+				prompts.push(request.prompt);
+				if (queueFollowUps && call < 20) {
+					binding.followUp = call === 0
+						? { start: 1, context: { messages: [base, imageNotice] }, signal: undefined }
+						: call === 8
+							? { start: 2, context: { messages: [base, notice(8), notice(9)] }, signal: undefined }
+							: { start: 1, context: { messages: [base, notice(call + 1)] }, signal: undefined };
+				}
+				return { stopReason: "end_turn" };
+			}),
+			close: vi.fn(async () => undefined),
+			holdPromptWatchdog: () => () => undefined,
+			cancel: vi.fn(async () => undefined),
+		};
+		binding = createDeferredBinding(sessionId, connection);
+		const internals = runtime as unknown as {
+			getBinding: (...args: unknown[]) => Promise<Record<string, unknown>>;
+		};
+		internals.getBinding = async () => binding;
+
+		const first = await drain(runtime.stream(model, { messages: [base] }, { sessionId }));
+		expect(first.stopReason).toBe("stop");
+		expect(promptCalls).toBe(9);
+		expect(binding.followUp).toBeUndefined();
+		expect(binding.pendingContextCount).toBe(2);
+		expect(binding.messageCount).toBe(2);
+		expect(JSON.stringify(prompts[1])).toContain("notice 1");
+		expect(JSON.stringify(prompts[1])).toContain("[image omitted]");
+		expect(JSON.stringify(prompts[8])).toContain("notice 8");
+		expect(JSON.stringify(prompts[8])).not.toContain("notice 9");
+		for (const prompt of prompts) {
+			const serialized = JSON.stringify(prompt);
+			expect(serialized).not.toContain('"type":"image"');
+			expect(serialized).not.toContain('"type":"resource"');
+		}
+
+		queueFollowUps = false;
+		const next = await drain(runtime.stream(model, { messages: [base, notice(8), notice(9)] }, { sessionId }));
+		expect(next.stopReason).toBe("stop");
+		expect(prompts).toHaveLength(10);
+		expect(JSON.stringify(prompts[9])).toContain("notice 9");
+	});
+
+	it("reconciles a shortened-prefix empty deferred delta cursor before breaking", async () => {
+		const { runtime } = setup(undefined, "default");
+		const sessionId = "deferred-short-empty";
+		const base = user("base");
+		const prompts: unknown[] = [];
+		let promptCalls = 0;
+		let initialCursor: { count: unknown; fingerprint: unknown } | undefined;
+		let binding: Record<string, unknown> = {};
+		const connection = {
+			closed: false,
+			process: { alive: true },
+			getSessionState: () => ({
+				modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] },
+			}),
+			prompt: vi.fn(async (request: { sessionId: string; prompt: unknown[] }) => {
+				const call = promptCalls++;
+				prompts.push(request.prompt);
+				if (call === 0) {
+					initialCursor = {
+						count: binding.pendingContextCount,
+						fingerprint: binding.pendingContextFingerprint,
+					};
+					binding.followUp = { start: 1, context: { messages: [base] }, signal: undefined };
+				}
+				return { stopReason: "end_turn" };
+			}),
+			close: vi.fn(async () => undefined),
+			holdPromptWatchdog: () => () => undefined,
+			cancel: vi.fn(async () => undefined),
+		};
+		binding = createDeferredBinding(sessionId, connection);
+		const internals = runtime as unknown as {
+			getBinding: (...args: unknown[]) => Promise<Record<string, unknown>>;
+		};
+		internals.getBinding = async () => binding;
+
+		const first = await drain(runtime.stream(model, {
+			messages: [base, user("second", 2), user("third", 3)],
+		}, { sessionId }));
+		expect(first.stopReason).toBe("stop");
+		expect(promptCalls).toBe(1);
+		expect(prompts).toHaveLength(1);
+		expect(initialCursor?.count).toBe(3);
+		expect(binding.followUp).toBeUndefined();
+		expect(binding.pendingContextCount).toBe(1);
+		expect(binding.messageCount).toBe(1);
+		expect(binding.pendingContextFingerprint).toBeDefined();
+		expect(binding.historyFingerprint).toBe(binding.pendingContextFingerprint);
+		expect(binding.historyFingerprint).not.toBe(initialCursor?.fingerprint);
 	});
 });

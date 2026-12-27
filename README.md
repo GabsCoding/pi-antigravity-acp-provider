@@ -1,78 +1,162 @@
 # pi-antigravity-acp-provider
 
-A [Pi](https://github.com/earendil-works/pi) provider for **Google Antigravity** backed by its official ACP server.
+A [Pi](https://github.com/earendil-works/pi) provider for **Google Antigravity**, backed by its official ACP server and packaged as a Gentle Shell–ready MIT fork of [`zacbemis/pi-antigravity-acp-provider`](https://github.com/zacbemis/pi-antigravity-acp-provider).
 
-## Features
+> **MIT attribution and fork notice**
+> This repository is a fork of [`zacbemis/pi-antigravity-acp-provider`](https://github.com/zacbemis/pi-antigravity-acp-provider), used under the MIT license. Upstream provides the original provider, standalone ACP runtime support, signed runtime update catalog, and test suite. This fork keeps that foundation and adds the Gentle Shell orchestration features below.
 
-- Registers `antigravity-acp/*` models with dynamic Shift+Tab reasoning effort selection for advertised tiers.
-- Uses ACP protocol v1 over the official TypeScript SDK (`@agentclientprotocol/sdk`).
+## What this fork adds
+
+- **Live `orchestratorMode: "auto"`** — resolves the active Gentle Shell profile on every turn, switching between `organic`, `full-delegation`, and `default` behavior without restarting or forking Gentle Shell.
+- **Eager/lazy MCP split** — `pi-bridge` packs priority Pi tools eagerly up to `48 KB`; additional tools move to the lazy `pi-ext` server and are discovered on demand.
+- **Deferred async subagent delivery** — `subagent_run` is forced to background mode over MCP, and `ask_antigravity` background results are delivered back into the session when they settle.
+- **Lossless mid-session context continuity** — a conversation-first `180,000`-byte ACP prompt budget bounds the outgoing payload while keeping Pi's own transcript 100% lossless, using best-effort `0o600` indexed Markdown spillover files when prompt budget allows, without mutating or auto-compacting Pi's transcript.
+- **Full-delegation coordinator isolation** — isolated `--gemini-dir` profile, provisioned `settings.json`, restricted MCP tool projection, and suppressed permission-skip flags.
+
+## Quick Start (Gentle Shell: Terminal & GPUI)
+
+1. **Install and log in with the unmodified official `agy` CLI.** Tested baseline: `agy 1.6.4`. Use the official CLI login; this provider does not extract credentials or modify the binary.
+2. **Install this fork in Pi / Gentle Shell** from Git:
+
+   ```bash
+   pi install git+https://github.com/GabrielEnriquezSosa/pi-antigravity-acp-provider
+   ```
+
+   Or run from a local clone:
+
+   ```bash
+   git clone https://github.com/GabrielEnriquezSosa/pi-antigravity-acp-provider.git
+   cd pi-antigravity-acp-provider
+   npm install
+   pi --no-extensions -e ./extensions/index.ts
+   ```
+
+3. **Point to your `agy` CLI and enable `auto` orchestration.** Set `nativeCliPath` in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (default `~/.pi/agent/antigravity-acp-provider/config.json`):
+
+   ```json
+   {
+     "nativeCliPath": "/absolute/path/to/agy",
+     "orchestratorMode": "auto"
+   }
+   ```
+
+   Alternatively, override with `AGY_ACP_CLI`:
+
+   ```bash
+   AGY_ACP_CLI="$(command -v agy)" pi
+   ```
+
+   Then run `/antigravity-acp orchestrator auto` in Pi and select an `antigravity-acp-cli` model in `/model`.
+
+`nativeCliPath` and `AGY_ACP_CLI` must be the absolute path to an executable `agy` CLI; an invalid path fails instead of falling back to another runtime or account. When neither is set, the provider uses the standalone managed ACP runtime.
+
+> **Permission default:** `permissions` defaults to `"yolo"` for upstream parity, which allows Antigravity-native commands and edits without confirmation. Opt into per-action confirmations with `/antigravity-acp permissions default` or `"permissions": "default"` in `config.json`. `full-delegation` automatically suppresses `--dangerously-skip-permissions`.
+
+## Commands
+
+Type `/antigravity-acp ` in Pi for subcommand completion. Running `/antigravity-acp` with no arguments defaults to `doctor`.
+
+| Subcommand | What it does |
+| --- | --- |
+| `setup` | Runs the setup wizard to verify auth/runtime and refresh discovered models. |
+| `doctor [--verbose]` | Shows provider, runtime, auth, session, quota, and usage diagnostics; `--verbose` adds redacted stderr and diagnostics paths. |
+| `status` | Shows the same runtime/session/usage summary as non-verbose `doctor`. |
+| `quota` | Shows Antigravity quota and process usage metrics. |
+| `update` | Installs the latest signed managed runtime release; alias: `update-runtime`. |
+| `updates [automatic\|notify\|manual]` | Shows or sets the managed runtime update mode. |
+| `permissions [default\|auto-edit\|yolo]` | Shows or sets the permission mode; without an argument it opens a selector. |
+| `tool-activity [off\|compact\|full]` | Shows or sets Antigravity tool activity display; without an argument it opens a selector. |
+| `orchestrator [default\|auto\|organic\|full-delegation]` | Shows or sets the orchestrator mode. `auto` follows the active Gentle Shell profile each turn. |
+| `readonly [on\|off]` | Shows or toggles read-only delegation: every `ask_antigravity` run uses `--sandbox --mode plan` and a conflicting `mode` is refused. |
+| `tools` | Shows which Antigravity built-in tools are enabled or disabled. |
+| `runs` | Lists background runs in flight. |
+| `stop [runId]` | Stops one background run, or every run when no id is given. |
+| `tasks` | Lists Antigravity `task-<N>.log` files, newest first, with liveness. |
+| `tasks tail <id>` | Shows the last lines of one task log. |
+| `artifacts [conversationId]` | Lists files Antigravity produced for a conversation. |
+| `artifacts open <n>` | Opens the nth artifact with the platform handler. |
+| `logout` | Clears this Pi profile's Google login and saved ACP sessions; aliases: `account`, `switch-account`. For the native CLI backend, prints `agy` auth guidance instead. |
+| `qualify` | Runs the setup/qualification wizard (same flow as `setup`). |
+
+`/gemini-acp` remains a deprecated command alias for `/antigravity-acp`.
+
+## Configuration
+
+Settings live in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (default Pi agent dir: `~/.pi/agent`). Saved ACP session bindings live beside it in `sessions.json`; utility sessions use `utility-cwd/` beside the config so discovery, quota, and auth do not write into your workspace.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `orchestratorMode` | unset (resolves to `default`) | `default`, `auto`, `organic`, or `full-delegation`. See [Operating modes](#operating-modes). |
+| `nativeCliPath` | unset | Absolute path to an executable `agy` CLI. `AGY_ACP_CLI` overrides it when set. |
+| `permissions` | `"yolo"` | `"yolo"`, `"auto_edit"`, or `"default"`. Upstream parity default; set `"default"` for per-action confirmations. |
+| `runtimeUpdates` | `"automatic"` | `automatic`, `notify`, or `manual` for the managed runtime. See [Runtime Updates](docs/RUNTIME-UPDATES.md). |
+| `toolActivity` | `"compact"` | `compact`, `off`, or `full`. |
+| `contextWindow` | `450000` | Integer from `65537` to `1000000`. Pi compacts above `contextWindow - reserveTokens` (`433,616` tokens with Pi's default reserve). Applies to both backends; restart Pi after changing it. |
+| `nativeWorkflows` | `false` | When `false`, excludes `run_workflow` so Antigravity does not generate `skills/system/run-workflow/SKILL.md` in the workspace. Set `true` to let the tool lists control it. |
+| `readonly` | off | When `true`, every `ask_antigravity` run is sandboxed in plan mode. |
+| `enabledTools` | unset (all allowed) | Allowlist of Antigravity built-in tool IDs, e.g. `["search_web", "read_url_content"]`. An empty array or non-array value disables all built-ins and leaves Pi MCP tools available. |
+| `disabledTools` | `[]` | Denylist of Antigravity built-in tool IDs, e.g. `["run_command", "generate_image"]`. The denylist wins when both lists are set. `run_workflow` is added while `nativeWorkflows` is `false`. |
+
+Restart Pi after changing tool settings or `contextWindow`. Tool filters apply to new, loaded, and resumed ACP sessions and do not filter Pi's `pi_*` MCP tools or replace permission controls.
+
+Environment overrides:
+
+| Variable | Effect |
+| --- | --- |
+| `AGY_ACP_CLI` | Absolute path to executable `agy`; overrides `nativeCliPath` and selects the native CLI backend when set. |
+| `AGY_ACP_ORCHESTRATOR_MODE` | Overrides persisted `orchestratorMode` for `default`, `auto`, `organic`, and `full-delegation`. |
+| `GENTLE_PI_ORCHESTRATOR_MODE` | During `auto` resolution, forces `organic` or `full-delegation`. |
+| `GENTLE_PI_AGENTS_CHILD=1` | Marks a child worker; bypasses `full-delegation` coordinator isolation and provisioning. Skip-permission flags remain forbidden for child profiles in `full-delegation` or `organic`. |
+| `PI_CODING_AGENT_DIR` | Overrides the Pi agent directory used for config, sessions, diagnostics, and spillover files. |
+| `PI_ANTIGRAVITY_ACP_DEBUG=1` | Writes bounded JSONL diagnostics under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/debug/`. See [Diagnostics](docs/DIAGNOSTICS.md). |
+| `PI_ANTIGRAVITY_ACP_STATE_DIR` | Overrides the Antigravity state root used for task logs and artifacts (default `~/.gemini/antigravity-acp`). |
+
+### Operating modes
+
+| Mode | Behavior |
+| --- | --- |
+| `default` | Standard provider behavior with normal Pi MCP tools and configured permissions. |
+| `auto` | Recommended for Gentle Shell Terminal and GPUI. Detects the active profile live per turn between `organic`, `full-delegation`, and `default`, without restarting or forking Gentle Shell. |
+| `organic` | Uses the unmodified `agy` profile; the coordinator executes understood work inline with native write and command tools available. |
+| `full-delegation` | Coordinator isolation: isolated `--gemini-dir` profile, provisioned `settings.json` denying direct `write_file(*)`/`command(*)` while allowing `mcp(pi-bridge/*)`, mutating Pi tools excluded from the MCP bridge (`write`, `edit`, `bash`, `bash_background`, `codemode`), and `--dangerously-skip-permissions` suppressed. Child workers with `GENTLE_PI_AGENTS_CHILD=1` bypass coordinator isolation. |
+
+`auto` resolves from `GENTLE_PI_ORCHESTRATOR_MODE`, then active coordinator instructions, then `profiles.json` in the Gentle Shell config home (`GENTLE_PI_CONFIG_HOME`, `GENTLE_SHELL_CONFIG_HOME`, or `gentle-ai` beside the Pi agent directory). See [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) for details and the Section 6 notice.
+
+## Provider capabilities
+
+- Registers `antigravity-acp/*` and `antigravity-acp-cli/*` models with dynamic Shift+Tab reasoning effort selection for advertised tiers.
+- Uses ACP protocol v1 over the official TypeScript SDK.
 - Supports streaming, cancellation, usage/quota reporting, persisted session restoration, and cost estimation from reference catalog rates.
-- Bridges compatible Pi tools over an authenticated loopback MCP server; `doctor`/`status` lists any omitted tools and reasons.
+- Bridges compatible Pi tools over an authenticated loopback MCP server. `doctor` and `status` list any omitted tools and reasons.
 - Answers native Antigravity questions through Pi selectors and text inputs, returning the answer to the same running ACP prompt. Dismissed, blocked, or headless questions are cancelled instead of leaving the agent waiting.
-- Supports persisted `default`, `auto-edit`, and `yolo` permission modes (default: `yolo`) with a single-use, fail-closed Pi permission broker for prompting modes.
+- Supports persisted `default`, `auto-edit`, and `yolo` permission modes with a single-use, fail-closed Pi permission broker for prompting modes.
 - Verifies managed ACP runtime installs and updates against an Ed25519-signed catalog (`automatic`, `notify`, or `manual` update modes).
-- Supports interactive browser OAuth, automatic SSH/headless OAuth relay, and `GEMINI_API_KEY` authentication.
+- Supports interactive browser OAuth, automatic SSH/headless OAuth relay, and `GEMINI_API_KEY` authentication for the standalone runtime.
 
-## Install & setup
+### Native `agy` CLI backend
 
-Install from npm:
+Set `nativeCliPath` or `AGY_ACP_CLI` to use the installed official `agy` CLI. The provider runs `agy acp` in the Pi session's working directory and uses the CLI's own credentials without touching the standalone runtime's login. `/antigravity-acp setup` probes the CLI. Pi tools use the same authenticated loopback HTTP MCP bridge as the standalone backend, and no `mcp_config.json` is needed.
 
-```bash
-pi install npm:pi-antigravity-acp-provider
-pi
-```
+The native backend does not support managed updates, Pi-side quota checks or account changes, or cross-restart ACP session restoration. `/antigravity-acp logout` prints `agy` auth guidance instead of clearing credentials. Unset `AGY_ACP_CLI` and `nativeCliPath` to return to the standalone runtime; an invalid explicit CLI path fails rather than falling back.
 
-Or run from source:
+### Standalone runtime discovery and environment
 
-```bash
-git clone https://github.com/zacbemis/pi-antigravity-acp-provider.git
-cd pi-antigravity-acp-provider
-npm install
-pi --no-extensions -e ./extensions/index.ts
-```
-
-In Pi:
-
-1. Run `/login`, choose **Sign in with an account**, then **Google Antigravity (ACP)** (or **Enter an API key** / set `GEMINI_API_KEY`).
-2. Wait for the official ACP server download and extraction if not already installed (~850 MB unpacked on Linux).
-3. Complete Google sign-in in the browser.
-4. Run `/antigravity-acp setup` to verify auth and refresh discovered models.
-5. Run `/model` to select an `antigravity-acp` model and press **Shift+Tab** to pick an advertised reasoning effort.
-
-### Runtime discovery & environment
-
-- **Binary order:** `AGY_ACP_BIN` → managed `~/.local/opt/agy-acp/current/` → `~/.local/bin/agy_acp_server.par` → `PATH` → automatic download from the official ACP registry (a global `agy` command is not required).
+- **Binary order:** `AGY_ACP_BIN` → managed `~/.local/opt/agy-acp/current/` → `~/.local/bin/agy_acp_server.par` → `PATH` → automatic download from the official ACP registry. A global `agy` command is not required for the standalone runtime.
 - **Proxies:** Loopback MCP traffic bypasses proxies. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` are preserved. On macOS with no explicit proxy env, enabled system HTTP proxies are probed to avoid unsupported SOCKS auto-selection. Set `PI_ANTIGRAVITY_ACP_PROXY` to an HTTP/HTTPS URL to override child proxy settings without modifying the parent environment.
-- **Node & TLS:** Standalone Pi builds need `node`/`nodejs` on `PATH` (or `NODE` set). `SSL_CERT_FILE` is preserved, falling back to `NIX_SSL_CERT_FILE` or a system CA bundle.
-
-### Experimental: use the installed `agy` CLI
-
-Sign in through Google's `agy` CLI first, then start Pi with `AGY_ACP_CLI` set to the absolute path to the `agy` executable. For example, on macOS/Linux if `agy` is on your `PATH`:
-
-```sh
-AGY_ACP_CLI="$(command -v agy)" pi
-```
-
-Select an `antigravity-acp-cli` model in Pi's `/model` picker. The provider runs `agy acp` in the Pi session's working directory and uses the CLI's own credentials without touching Pi's existing `antigravity-acp` login. Use `/antigravity-acp setup` to probe the CLI. Pi tools use the same authenticated loopback HTTP MCP bridge as the standalone backend. This works on `agy` 1.5.25 even though its ACP handshake doesn't advertise HTTP MCP; no `mcp_config.json` is needed.
-
-Use `/antigravity-acp permissions` to select `default` (ask before sensitive operations), `auto-edit` (agy's `accept-edits` mode), or `yolo` (the provider default; runs `agy acp --dangerously-skip-permissions` to auto-approve tool requests). Switching to or from `yolo` recreates the ACP session so the new process has the right launch flags.
-
-The native backend does not support managed updates, Pi-side quota checks or account changes, or cross-restart ACP session restoration.
-
-The verified standalone runtime remains the default. Unset `AGY_ACP_CLI` to return to it. An invalid explicit CLI path fails rather than falling back to another account or runtime.
+- **Node and TLS:** Standalone Pi builds need `node` or `nodejs` on `PATH` (or `NODE` set). `SSL_CERT_FILE` is preserved, falling back to `NIX_SSL_CERT_FILE` or a system CA bundle.
 
 ### Intel macOS setup caveat
 
-Google's standalone Intel macOS (`darwin-x86_64`) ACP builds (including `1.5.2`) have an upstream Hardened Runtime/libffi startup hang where `initialize` never answers ([upstream #1393](https://github.com/google-antigravity/antigravity-cli/issues/1393)). A `SyntaxWarning` on stderr is unrelated, and retrying or raising timeouts will not fix an affected binary. This provider does not strip or replace Google's code signatures.
+Google's standalone Intel macOS (`darwin-x86_64`) ACP builds have an upstream Hardened Runtime/libffi startup hang where `initialize` never answers ([upstream issue](https://github.com/google-antigravity/antigravity-cli/issues/1393)). A `SyntaxWarning` on stderr is unrelated, and retrying or raising timeouts will not fix an affected binary. This provider does not strip or replace Google's code signatures.
 
-While awaiting a fixed standalone build, use the official `agy` CLI directly, or opt into an executable wrapper script via `AGY_ACP_BIN` (bare executable path, not a shell command):
+While waiting for a fixed standalone build, use the official `agy` CLI directly (`nativeCliPath` or `AGY_ACP_CLI`), or opt into an executable wrapper script via `AGY_ACP_BIN` (bare executable path, not a shell command):
 
 ```sh
 #!/bin/sh
 exec /absolute/path/to/agy acp "$@"
 ```
 
-Then select `/antigravity-acp permissions default` (the host CLI may reject `yolo` and use different mode IDs). This wrapper is a best-effort workaround, **not full host CLI backend support**: sign in via `agy` itself; this provider's login/logout, credential preflight, and quota commands are not authoritative for that backend. Do not pass permission-bypass flags.
+Then select `/antigravity-acp permissions default` (the host CLI may reject `yolo` and use different mode IDs). This wrapper is best-effort, not full host CLI backend support: sign in through `agy` itself; this provider's login/logout, credential preflight, and quota commands are not authoritative for that backend. Do not pass permission-bypass flags.
 
 ### SSH and headless Google login
 
@@ -80,60 +164,66 @@ Over SSH, or on Linux without `DISPLAY`/`WAYLAND_DISPLAY`, `/login` automaticall
 
 1. Pi prints the Google authorization URL.
 2. Open it in a local browser and finish sign-in.
-3. Copy the **complete final `127.0.0.1` redirect URL** from the browser address bar (the page itself may show a connection error).
-4. Paste the URL into Pi. The provider validates host, port, path, and OAuth state and relays it to the server's loopback listener (no SSH port-forward needed).
+3. Copy the complete final `127.0.0.1` redirect URL from the browser address bar (the page itself may show a connection error).
+4. Paste the URL into Pi. The provider validates host, port, path, and OAuth state and relays it to the server's loopback listener, so no SSH port-forward is needed.
 
 Set `PI_ANTIGRAVITY_ACP_OAUTH_MODE=manual` or `browser` to override auto-detection. Manual relay is not supported on Windows.
 
-### Credentials & switching Google accounts
+### Credentials and switching Google accounts
 
-Each Pi profile stores its Google token under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/gemini/antigravity-acp/` (Pi's auth store holds only a non-secret marker). Credentials are isolated per profile and are not shared with `GEMINI_HOME`, macOS Keychain, or other Antigravity clients.
+Each Pi profile stores its Google token under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/gemini/antigravity-acp/`; Pi's auth store holds only a non-secret marker. Credentials are isolated per profile and are not shared with `GEMINI_HOME`, macOS Keychain, or other Antigravity clients.
 
-- **Switch accounts:** Close other Pi processes using the profile and run `/login antigravity-acp` (clears the profile's previous cached token and ACP bindings before sign-in).
-- **Logout:** Run `/antigravity-acp logout` (or `account`) to immediately delete the profile's Google token and saved bindings, plus Pi's `/logout` to remove the auth marker or stored API key.
+- **Switch accounts:** close other Pi processes using the profile and run `/login antigravity-acp` (clears the profile's previous cached token and ACP bindings before sign-in).
+- **Logout:** run `/antigravity-acp logout` (or `account`) to delete the profile's Google token and saved bindings, plus Pi's `/logout` to remove the auth marker or stored API key.
 
-## Models & reasoning
+### Models and reasoning
 
 - Models are discovered from the ACP server and cached in Pi's model store so newly advertised models remain selectable at startup before background refresh completes.
+- Native `antigravity-acp-cli` models are not cached in Pi's model store: offline startup uses an `agy` 1.6.3 catalog fallback that live discovery replaces once `agy acp` answers. Saved selections still advertised by `agy` resolve offline; pre-1.6.3 entries only reappear if live discovery advertises them.
 - Effort-qualified IDs are collapsed into one model entry per family; only advertised tiers are exposed via **Shift+Tab**.
-- Listing a model does not guarantee account eligibility (e.g., some Gemini 4 models require AI Ultra or eligible Enterprise plans). If a model returns `Requested entity was not found`, verify access in the official Antigravity app/CLI and select another advertised model.
+- Listing a model does not guarantee account eligibility (some models require specific plans). If a model returns `Requested entity was not found`, verify access in the official Antigravity app/CLI and select another advertised model.
 
-## Commands & configuration
+## Background delegation and artifacts
 
-Type `/antigravity-acp ` in Pi for subcommand and option tab-completion:
+The provider exposes `ask_antigravity`, a tool the model can call to delegate a prompt to Antigravity's headless CLI. With `background: true` the call returns a `bg_<id>` run id immediately; when the run settles its answer is delivered back into the session as an untrusted message that starts a turn. Up to four runs are in flight at once, and a fifth is refused with a message telling the model to stop one or run without `background`. Escape does not kill a background run; only an explicit stop does.
 
-```text
-/antigravity-acp setup
-/antigravity-acp doctor [--verbose]
-/antigravity-acp status
-/antigravity-acp quota
-/antigravity-acp update
-/antigravity-acp updates [automatic|notify|manual]
-/antigravity-acp logout | account
-/antigravity-acp permissions [default|auto-edit|yolo]
-/antigravity-acp tool-activity [off|compact|full]
-```
+| Parameter | Effect |
+| --- | --- |
+| `prompt` | The delegated prompt (required). |
+| `model` | Model for the run. |
+| `cwd` | Working directory (defaults to the Pi session cwd). |
+| `conversationId` | Resume a previous run; the answer reports the id to continue from. |
+| `includeContext` | `"none"` (default), `"digest"` (bounded transcript in the prompt), or `"full"` (whole transcript written to a temp file the run is told to read). |
+| `mode` | `accept-edits`, `auto`, or `plan`. |
+| `background` | Return a run id immediately and deliver the answer later. |
 
-Settings live in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (default `PI_CODING_AGENT_DIR`: `~/.pi/agent`):
+Every run captures the returned `conversation_id`, so a follow-up can pick up the same Antigravity conversation.
 
-- `permissions`: `yolo` (default), `auto_edit`, or `default`
-- `runtimeUpdates`: `automatic` (default), `notify`, or `manual` — see [`docs/RUNTIME-UPDATES.md`](docs/RUNTIME-UPDATES.md)
-- `toolActivity`: `compact` (default), `off`, or `full`
-- `contextWindow`: `450000` tokens by default. Pi compacts above `contextWindow - reserveTokens` (433,616 tokens with Pi's default reserve), leaving headroom before agy's [reported ~500K server-side compaction](https://github.com/zacbemis/pi-antigravity-acp-provider/issues/151). Set an integer from `65537` to `1000000` to override this for both the managed and native CLI providers. Restart Pi after changing it.
-- `nativeWorkflows`: `false` (default) — excludes `run_workflow` so Antigravity does not generate `skills/system/run-workflow/SKILL.md` in your workspace (see [upstream #1330](https://github.com/google-antigravity/antigravity-cli/issues/1330)). Set to `true` to let the tool lists below control its availability.
-- `enabledTools`: unset by default — allow only the listed Antigravity built-in tool IDs, e.g. `["search_web", "read_url_content"]`. An empty array or a non-array value disables all built-in tools and leaves Pi MCP tools available.
-- `disabledTools`: `[]` (default) — deny the listed Antigravity built-in tool IDs, e.g. `["run_command", "generate_image"]`. The denylist wins when both lists are set. `run_workflow` is added to it while `nativeWorkflows` is `false`.
+Artifacts and task logs are read from the Antigravity state root (`~/.gemini/antigravity-acp`, overridable with `PI_ANTIGRAVITY_ACP_STATE_DIR`). Both surfaces are read-only: nothing is created or modified, and symlinks that resolve outside the conversation directory are dropped. Task liveness comes from one batched `lsof` call; when `lsof` is unavailable the list reports liveness as unknown instead of guessing.
 
-Restart Pi after changing tool settings. These filters apply to new, loaded, and resumed ACP sessions. They do not filter Pi's `pi_*` MCP tools or replace permission controls, and require an ACP runtime that honors the metadata (verified on managed ACP 1.5.2).
+A background run lives and dies with the Pi session. `/new`, `/fork`, `/resume`, and `/reload` tear down the extension instance, so in-flight runs are stopped. Each run is written to a small ledger (`background-runs.json` next to the provider config) and removed once its answer is delivered, so the next session can tell you which runs a restart interrupted and what they were asked to do — `/antigravity-acp runs` lists them too. The answer itself is not recovered: keeping an orphan `agy` process alive would leave an agent running and spending quota with nobody able to see or stop it, so a restart stops the run and reports it instead. `background` is refused in print and JSON modes, which cannot receive a later message.
 
-Saved ACP session bindings are stored beside `config.json` in `sessions.json`. Utility sessions (model discovery, quota, auth) run in `utility-cwd/` beside the config so they do not write into your workspace.
+## Reliability and diagnostics
+
+- **Early lifecycle and debug logs:** Valid requests emit Pi's `start` event before setup begins. Set `PI_ANTIGRAVITY_ACP_DEBUG=1` to write private, bounded JSONL phase/timing metadata logs under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/debug/` (paths are listed in `status`/`doctor`). See [Diagnostics](docs/DIAGNOSTICS.md).
+- **Timeouts and recovery:** Prompts use inactivity watchdogs (10 minutes idle while streaming; 60 minutes while a tool or permission request is active). Cancellation sends `session/cancel` with a 1.5-second force-close grace period. Warm bindings default to capacity 4 with a 30-minute idle expiry.
+- **Rate limits and quota errors:** Account quota exhaustion and persistent HTTP 429 `RESOURCE_EXHAUSTED` retry loops (beyond 2 retries or 15 seconds of announced retry delay) fail with a `quota` error starting with `Antigravity quota exceeded` so Pi does not auto-retry them.
+- **Refused and over-long prompts:** After a quota error or Antigravity's plain-text context overflow reply (`The input token count exceeds the maximum number of tokens allowed (…)`), the ACP session and its saved record are discarded, so the next turn rebuilds from Pi history instead of appending the same request to the server-side session again. The overflow reply fails the turn as `Antigravity context overflow: …`, which Pi recognizes as a context overflow and compacts.
+- **Slash commands in prompts:** Leading slashes (and `/plan`, `/usage`, `/logout`) are prefixed with an invisible `U+200B` so the ACP server passes them to the model as text rather than intercepting them.
+- **System instructions and context budget:** Instructions, history, and the current request share a `180,000`-byte UTF-8 prompt budget. Only history is trimmed; a prompt that cannot fit the instructions and request intact is rejected. Active tool-loop entries stay pinned to preserve turn coherence, but oversized pinned tool bodies can still be truncated to stay within the budget. When history is compacted or omitted, older entries are written best-effort to a `0o600` indexed Markdown spillover file under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/context-spill/` only when sufficient remaining prompt budget exists for the spillover notice, and the prompt then points the model to it for exact details. Pi's own transcript stays 100% lossless and is never mutated or auto-compacted by this step; only the outgoing ACP payload is bounded. Mid-turn instruction changes complete the active prompt and force a fresh session on the next turn.
+- **Split-turn compaction:** Mid-turn compaction rotates a stale ACP session and delivers the continuation as an `external-delta` context resource instead of appending to stale server-side history.
+- **Warm session invalidation:** Bindings invalidate when mode, model, tool fingerprint, instruction prefix, or history no longer matches; failed mode changes close the affected session rather than reusing unverified state.
 
 ### Quota event API
 
-Other Pi extensions can request the cached (60s) quota snapshot from the event bus:
+Other Pi extensions can request the cached (60-second) quota snapshot from the event bus:
 
 ```ts
-pi.events.emit("antigravity-acp:quota:request", { reply: (result) => { /* { ok: true, quota } | { ok: false, error } */ } });
+pi.events.emit("antigravity-acp:quota:request", {
+  reply: (result) => {
+    /* { ok: true, quota } | { ok: false, error } */
+  },
+});
 ```
 
 `AntigravityQuotaSnapshot` is exported from `extensions/index.ts`:
@@ -147,35 +237,28 @@ A turn that fails with a provider error also carries one entry in the assistant 
 { type: "antigravity-acp:error", timestamp, error: { name, message, code }, details? }
 ```
 
-`error.code` is one of `auth`, `model`, `protocol`, `quota`, `spawn`, `timeout`, `process_exit`, `invalid_input` or `aborted`. Quota errors add `details`:
+`error.code` is one of `auth`, `model`, `protocol`, `quota`, `spawn`, `timeout`, `process_exit`, `invalid_input`, or `aborted`. Quota errors add `details`:
 
 - Account quota exhausted: `{ reason: "account_exhausted", model, resetAt? }`, with `resetAt` as an ISO 8601 time.
 - Persistent 429 `RESOURCE_EXHAUSTED`: `{ reason: "rate_limited", retries, nextRetryMs? }`.
 
-## Reliability & diagnostics
+## Runtime updates and signed catalog
 
-- **Early lifecycle & debug logs:** Valid requests emit Pi's `start` event before setup begins. Set `PI_ANTIGRAVITY_ACP_DEBUG=1` to write private, bounded JSONL phase/timing metadata logs under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/debug/` (paths are listed in `status`/`doctor`). See [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md).
-- **Timeouts & recovery:** Prompts use inactivity watchdogs (10 minutes idle while streaming; 60 minutes while a tool or permission request is active; configurable via `promptIdleTimeoutMs` / `promptWorkIdleTimeoutMs`). Cancellation sends `session/cancel` with a 1.5s force-close grace period. Warm bindings default to capacity 4 and 5-minute idle expiry.
-- **Rate limits & quota errors:** Account quota exhaustion and persistent HTTP 429 `RESOURCE_EXHAUSTED` retry loops (beyond 2 retries or 15s of announced retry delay) fail with a `quota` error starting with `Antigravity quota exceeded` so Pi does not auto-retry them.
-- **Refused and over-long prompts:** After a quota error or Antigravity's plain-text context overflow reply (`The input token count exceeds the maximum number of tokens allowed (…)`), the ACP session and its saved record are discarded, so the next turn rebuilds from Pi history instead of appending the same request to the server-side session again. The overflow reply fails the turn as `Antigravity context overflow: …`, which Pi recognizes as a context overflow and compacts.
-- **Slash commands in prompts:** Leading slashes (and `/plan`, `/usage`, `/logout`) are prefixed with an invisible `U+200B` so the ACP server passes them to the model as text rather than intercepting them.
-- **System instructions:** Instructions, history, and the current request share a 180,000-byte UTF-8 prompt budget. Only history is trimmed; a prompt that cannot fit the instructions and request intact is rejected. Mid-turn instruction changes complete the active prompt and force a fresh session on the next turn.
-- **Steering:** A steer queued during a Pi-handled tool call cancels the current prompt and becomes the next request in the same Antigravity session, with the tool result included as context. If the session can't be reused, the provider rebuilds it from Pi history. Tools that run entirely inside Antigravity don't create a Pi tool boundary, so queued messages during those calls wait until the ACP turn returns. To use Pi tool boundaries instead, set `enabledTools` to `[]` and restart Pi. The task must have an equivalent Pi tool exposed through MCP.
+Managed runtime installs default to `automatic` updates; see [Runtime Updates](docs/RUNTIME-UPDATES.md) for modes, trust checks, and catalog refresh workflows.
 
-## Security boundary
+**Upstream signing note:** this fork currently uses the upstream `zacbemis/pi-antigravity-acp-provider` runtime manifest infrastructure. The embedded Ed25519 public key and remote `runtime-manifest.json` URL still point to upstream, so managed runtime updates verify and install releases signed by upstream. Native `agy` CLI updates are managed outside Pi by the official CLI installer.
 
-This provider launches a full coding agent with your OS privileges. **The default `yolo` mode allows Antigravity-native commands and edits without confirmation.** Use `/antigravity-acp permissions default` for confirmation prompts.
+## Terms of Service & Disclaimer (Section 6)
 
-- Disabling ACP filesystem/terminal client callbacks is **not a sandbox** for Antigravity-native tools.
-- Pi hooks govern tools routed through the `pi_` MCP namespace; native tools are governed by Antigravity policy and ACP permission requests.
-- New and restored sessions must advertise and confirm the requested mode. `auto-edit` negotiates `auto_edit` or an advertised `accept-edits` alias; unsupported modes (such as `yolo` on a host CLI exposing only `auto`/`plan`) fail closed with advertised mode names rather than silently falling back.
-- Failed mode switches or unexpected mode-change notifications immediately close and invalidate the affected session.
+This provider is intended for personal use with the unmodified official `agy` CLI or official standalone ACP runtime and official login. It supports official ACP/MCP usage, rules, and `settings.json` customization. It does not extract OAuth tokens, call private endpoints, act as an OpenAI-compatible or raw model proxy, use `enabledTools: []` to repurpose Antigravity as a raw model backend, or support account sharing or reselling. `auto` and `organic` are the recommended everyday defaults; use `full-delegation` only when coordinator isolation is needed, understanding that Pi still directs orchestration.
+
+Read [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) for the full Section 6 notice. This summary is not legal advice; review the [Google Antigravity Additional Terms](https://antigravity.google/terms/) and re-check them when `agy` or the operating mode changes.
 
 ## Compatibility
 
 - **Node.js:** `>=22.19.0` (CI tests 22.19.0 and 24).
-- **Pi & ACP:** Supports Pi 1.5.x+ (CI uses Pi 1.7.0), ACP SDK 2.12.0, and ACP protocol 1 (uses the full-v1 `/unstable` entrypoint for draft usage/lifecycle fields; does not enable experimental ACP v2).
-- **Platforms:** Linux x64/ARM64 (glibc only; Alpine/musl is rejected), macOS ARM64/Intel (see [Intel macOS caveat](#intel-macos-setup-caveat)), and Windows x64/ARM64. Bundled signed catalog approves Antigravity ACP releases through `1.5.2`.
+- **Pi and ACP:** Supports Pi 1.5.x+ (CI uses Pi 1.7.0), ACP SDK 2.12.x, and ACP protocol 1 (uses the full-v1 `/unstable` entrypoint for draft usage/lifecycle fields; does not enable experimental ACP v2).
+- **Platforms:** Linux x64/ARM64 (glibc only; Alpine/musl is rejected), macOS ARM64/Intel (see the Intel macOS caveat), and Windows x64/ARM64. The bundled signed catalog approves Antigravity ACP releases through `1.5.2`.
 
 ## Development
 
@@ -188,8 +271,13 @@ npm run test:qualify    # live cancel, restore, MCP, model, permission checks (o
 npm audit --audit-level=moderate
 ```
 
-See [`docs/MAINTENANCE.md`](docs/MAINTENANCE.md) for release, CI, and runtime-catalog signing workflows.
+See [Maintenance](docs/MAINTENANCE.md) for release, CI, and runtime-catalog signing workflows.
 
-## License
+## Documentation & License
 
-MIT
+- [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) — orchestrator modes, permission defaults, lossless Pi transcript continuity with bounded ACP payloads, and the Section 6 notice.
+- [Diagnostics](docs/DIAGNOSTICS.md) — debug logs, lifecycle events, and troubleshooting.
+- [Runtime Updates](docs/RUNTIME-UPDATES.md) — signed catalog trust model and update modes.
+- [Maintenance](docs/MAINTENANCE.md) — release, CI, and runtime-catalog signing workflows.
+
+MIT licensed. Original work by [`zacbemis/pi-antigravity-acp-provider`](https://github.com/zacbemis/pi-antigravity-acp-provider); see [LICENSE](LICENSE) for the full license text.

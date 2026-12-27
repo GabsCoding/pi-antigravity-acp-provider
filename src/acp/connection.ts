@@ -53,6 +53,22 @@ export interface AntigravityConnectionOptions extends AntigravityProcessOptions 
 	maxFrameBytes?: number;
 }
 
+function supportsEagerMcp(version = ""): boolean {
+	const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version);
+	if (!match || match[4]?.split(".").some((part) => /^0\d+$/.test(part))) return false;
+	const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3]);
+	if (major !== 1) return major > 1;
+	if (minor !== 5) return minor > 5;
+	return patch > 26 || (patch === 26 && !match[4]);
+}
+
+export function sessionFeatures(info: InitializeResponse, servers: McpServer[]) {
+	// Pi's system prompt stays in `# Pi session instructions`: `agy 1.6.4` hangs/429s when Pi's full prompt is sent via `_meta.antigravity.systemPrompt.append`.
+	return {
+		eager: supportsEagerMcp(info.agentInfo?.version) && servers.some((server) => server.name === "pi-bridge"),
+	};
+}
+
 export class AntigravityAcpConnection {
 	readonly process: AntigravityProcess;
 	readonly initialized: Promise<InitializeResponse>;
@@ -158,7 +174,7 @@ export class AntigravityAcpConnection {
 					const selector = findSessionSelector(state, "mode");
 					this.sessions.set(notification.sessionId, {
 						...state,
-						...(state.modes ? { modes: { ...state.modes, currentModeId } } : {}),
+						modes: { availableModes: [], ...state.modes, currentModeId },
 						...(selector && state.configOptions ? { configOptions: state.configOptions.map(
 							(option) => option === selector ? { ...selector, currentValue: currentModeId } : option,
 						) } : {}),
@@ -219,15 +235,23 @@ export class AntigravityAcpConnection {
 		);
 	}
 
+	private sessionMetadata(info: InitializeResponse, servers: McpServer[]) {
+		const { eager } = sessionFeatures(info, servers);
+		return { antigravity: {
+			...this.sessionToolMetadata.antigravity,
+			...(eager ? { eagerMcpServers: ["pi-bridge"] } : {}),
+		} };
+	}
+
 	async newSession(
 		cwd: string,
 		signal?: AbortSignal,
 		mcpServers: McpServer[] = [],
 	): Promise<AcpNewSessionResponse> {
-		await this.initialize();
+		const info = await this.initialize(signal);
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionMetadata(info, mcpServers) }),
 				this.operationTimeoutMs,
 				"session/new",
 			),
@@ -247,10 +271,10 @@ export class AntigravityAcpConnection {
 		mcpServers: McpServer[] = [],
 		signal?: AbortSignal,
 	): Promise<SessionState> {
-		await this.initialize();
+		const info = await this.initialize(signal);
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionMetadata(info, mcpServers) }),
 				this.operationTimeoutMs,
 				"session/load",
 			),
@@ -265,10 +289,10 @@ export class AntigravityAcpConnection {
 		mcpServers: McpServer[] = [],
 		signal?: AbortSignal,
 	): Promise<SessionState> {
-		await this.initialize();
+		const info = await this.initialize(signal);
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionMetadata(info, mcpServers) }),
 				this.operationTimeoutMs,
 				"session/resume",
 			),
@@ -286,19 +310,28 @@ export class AntigravityAcpConnection {
 		if (split) {
 			const baseConfirmed = findSessionSelector(state, "model")?.currentValue === split.base ||
 				await this.applySelector(sessionId, "model", split.base, signal);
-			if (baseConfirmed) {
-				// Changing the base may replace the effort selector. Require a fresh
-				// confirmation; never report a partially applied selection as success.
+			// Some legacy servers ignore selector writes. Set only the base via the
+			// draft method, then require the effort response to confirm both values.
+			if (!baseConfirmed) await this.setLegacyModel(sessionId, split.base, signal);
+			if (!baseConfirmed || findSessionSelector(this.getSessionState(sessionId), "thought_level")?.currentValue !== split.effort) {
 				if (!await this.applySelector(sessionId, "thought_level", split.effort, signal)) {
 					throw new AntigravityAcpError("protocol", "Antigravity did not confirm the requested thought_level selection");
 				}
-				if (findSessionSelector(this.getSessionState(sessionId), "model")?.currentValue !== split.base) {
-					throw new AntigravityAcpError("protocol", "Antigravity changed the model during thought_level selection");
-				}
-				return;
 			}
+			const confirmed = this.getSessionState(sessionId);
+			if (findSessionSelector(confirmed, "model")?.currentValue !== split.base) {
+				throw new AntigravityAcpError("protocol", "Antigravity changed the model during thought_level selection");
+			}
+			if (findSessionSelector(confirmed, "thought_level")?.currentValue !== split.effort) {
+				throw new AntigravityAcpError("protocol", "Antigravity did not confirm the requested thought_level selection");
+			}
+			return;
 		}
 		if (await this.applySelector(sessionId, "model", modelId, signal)) return;
+		await this.setLegacyModel(sessionId, modelId, signal);
+	}
+
+	private async setLegacyModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<void> {
 		// Older official Antigravity builds still implement this removed draft
 		// method. Preserve its classified auth/transport errors and their causes.
 		await this.withAbort(
@@ -314,7 +347,6 @@ export class AntigravityAcpConnection {
 	async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<void> {
 		await this.initialize(signal);
 		if (await this.setSelector(sessionId, "mode", modeId, signal)) return;
-		const previousModes = this.getSessionState(sessionId).modes;
 		await this.withAbort(
 			this.withDeadline(
 				this.connection.agent.request(methods.agent.session.setMode, { sessionId, modeId }),
@@ -323,11 +355,6 @@ export class AntigravityAcpConnection {
 			),
 			signal,
 		);
-		const state = this.getSessionState(sessionId);
-		// An empty legacy reply implies success only if no explicit mode state arrived.
-		if (previousModes && state.modes === previousModes) {
-			this.sessions.set(sessionId, { ...state, modes: { ...previousModes, currentModeId: modeId } });
-		}
 	}
 
 	getSessionState(sessionId: string): SessionState {

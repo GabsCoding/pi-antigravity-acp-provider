@@ -12,7 +12,7 @@ import { AntigravityAcpError } from "./acp/errors.js";
 import { NATIVE_PROVIDER_ID } from "./acp/native-cli.js";
 import { hasSavedGoogleLogin, isGoogleLoginMarker, newGoogleLoginMarker } from "./auth.js";
 import { loadConfig, type AntigravityAcpConfig } from "./config.js";
-import { FALLBACK_MODELS, modelForAcpStream, projectModels, PROVIDER_ID, restoreModels } from "./models.js";
+import { FALLBACK_MODELS, modelForAcpStream, NATIVE_FALLBACK_MODELS, projectModels, PROVIDER_ID, restoreModels } from "./models.js";
 import { AntigravityRuntime } from "./runtime.js";
 
 export interface AntigravityProviderBundle {
@@ -28,7 +28,7 @@ export function createAntigravityProvider(
 	const id = runtime.usesNativeCli ? NATIVE_PROVIDER_ID : PROVIDER_ID;
 	const catalog = (entries: readonly Model<"antigravity-acp">[]) =>
 		entries.map((entry) => ({ ...entry, provider: id, contextWindow: contextWindow ?? entry.contextWindow }));
-	let models = catalog(FALLBACK_MODELS);
+	let models = catalog(runtime.usesNativeCli ? NATIVE_FALLBACK_MODELS : FALLBACK_MODELS);
 	const provider: Provider<"antigravity-acp"> = {
 		id,
 		name: runtime.usesNativeCli ? "Google Antigravity (agy CLI)" : "Google Antigravity (ACP)",

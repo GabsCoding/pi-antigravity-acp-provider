@@ -1,20 +1,26 @@
 {
   "name": "pi-antigravity-acp-provider",
   "version": "0.1.26",
-  "description": "First-class Google Antigravity ACP provider for Pi",
+  "description": "Google Antigravity ACP provider for Pi and Gentle Shell (MIT fork of zacbemis/pi-antigravity-acp-provider)",
   "type": "module",
   "license": "MIT",
   "author": {
     "name": "zacbemis",
     "url": "https://github.com/zacbemis"
   },
+  "contributors": [
+    {
+      "name": "Gabriel Enriquez Sosa",
+      "url": "https://github.com/GabrielEnriquezSosa"
+    }
+  ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zacbemis/pi-antigravity-acp-provider.git"
+    "url": "git+https://github.com/GabrielEnriquezSosa/pi-antigravity-acp-provider.git"
   },
-  "homepage": "https://github.com/zacbemis/pi-antigravity-acp-provider#readme",
+  "homepage": "https://github.com/GabrielEnriquezSosa/pi-antigravity-acp-provider#readme",
   "bugs": {
-    "url": "https://github.com/zacbemis/pi-antigravity-acp-provider/issues"
+    "url": "https://github.com/GabrielEnriquezSosa/pi-antigravity-acp-provider/issues"
   },
   "keywords": [
     "pi-package",
