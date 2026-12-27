@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { buildPromptParts, neutralizeSlashCommands } from "../src/stream/context.js";
-import { writeContextSpillFile } from "../src/stream/context-spill.js";
+import { resolveContextSpillPath, writeContextSpillFile } from "../src/stream/context-spill.js";
 import { usageFromPrompt } from "../src/stream/usage.js";
 
 const LIMIT = 180_000;
@@ -305,6 +305,7 @@ describe("conversation-first history budgeting", () => {
 	it("compacts bulky older tool payloads first so every User and Assistant turn survives", () => {
 		let spillDoc: string | undefined;
 		const { prompt } = buildPromptParts(bulkyToolHistoryContext(), true, undefined, undefined, undefined, {
+			spilloverPath: "/tmp/spill/full-history.md",
 			writeSpillover: (content) => { spillDoc = content; return "/tmp/spill/full-history.md"; },
 		});
 		const text = resourceText(prompt[0]);
@@ -340,6 +341,7 @@ describe("conversation-first history budgeting", () => {
 		expect(plainText).not.toContain("see spillover file");
 
 		const withSpill = buildPromptParts(dialogueOverflowContext(), true, undefined, undefined, undefined, {
+			spilloverPath: "/tmp/spill/dialogue.md",
 			writeSpillover: (content) => { spillDoc = content; return "/tmp/spill/dialogue.md"; },
 		});
 		const spillText = resourceText(withSpill.prompt[0]);
@@ -367,6 +369,7 @@ describe("conversation-first history budgeting", () => {
 		] };
 		let doc: string | undefined;
 		const { prompt } = buildPromptParts(context, true, undefined, undefined, undefined, {
+			spilloverPath: "/tmp/spill/indexed.md",
 			writeSpillover: (content) => { doc = content; return "/tmp/spill/indexed.md"; },
 		});
 		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
@@ -402,6 +405,7 @@ describe("conversation-first history budgeting", () => {
 	it("degrades gracefully when the spillover writer throws or returns undefined", () => {
 		let calls = 0;
 		const throwing = buildPromptParts(dialogueOverflowContext(), true, undefined, undefined, undefined, {
+			spilloverPath: "/tmp/spill/throwing.md",
 			writeSpillover: () => { calls += 1; throw new Error("disk full"); },
 		});
 		expect(calls).toBe(1);
@@ -414,6 +418,7 @@ describe("conversation-first history budgeting", () => {
 
 		calls = 0;
 		const missing = buildPromptParts(dialogueOverflowContext(), true, undefined, undefined, undefined, {
+			spilloverPath: "/tmp/spill/missing.md",
 			writeSpillover: () => { calls += 1; return undefined; },
 		});
 		expect(calls).toBe(1);
@@ -434,6 +439,7 @@ describe("conversation-first history budgeting", () => {
 		] };
 		let doc: string | undefined;
 		const { prompt } = buildPromptParts(context, true, undefined, undefined, undefined, {
+			spilloverPath: "/tmp/spill/emoji.md",
 			writeSpillover: (content) => { doc = content; return "/tmp/spill/emoji.md"; },
 		});
 		const text = resourceText(prompt[0]);
@@ -454,7 +460,10 @@ describe("conversation-first history budgeting", () => {
 			undefined,
 			undefined,
 			undefined,
-			{ writeSpillover: () => { calls += 1; return "/tmp/spill/never.md"; } },
+			{
+				spilloverPath: "/tmp/spill/never.md",
+				writeSpillover: () => { calls += 1; return "/tmp/spill/never.md"; },
+			},
 		);
 		expect(calls).toBe(0);
 		expect(prompt.some((block) => block.type === "text" && block.text.includes("SMALL_REQUEST"))).toBe(true);
@@ -470,24 +479,124 @@ describe("conversation-first history budgeting", () => {
 		context.messages.push(result("x".repeat(210_000) + "SECOND_TAIL", "call-2", "write"));
 		let calls = 0;
 		const { prompt } = buildPromptParts(context, true, undefined, undefined, undefined, {
+			spilloverPath: "/tmp/spill/too-tight.md",
 			writeSpillover: () => { calls += 1; return "/tmp/spill/too-tight.md"; },
 		});
 		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
 		expect(calls).toBe(0);
 	});
 
-	it("omits an unfittable spillover notice and its marker reference without exceeding the limit", () => {
+	it("does not write an orphan spillover file when the real path notice cannot fit", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-spill-orphan-"));
+		try {
+			const spilloverPath = path.join(root, "p".repeat(220), "q".repeat(220), "0".repeat(32) + ".md");
+			let calls = 0;
+			const context: Context = { messages: [
+				{ role: "user", content: `OLDER_GOAL${"x".repeat(20_000)}`, timestamp: 1 },
+				{ role: "user", content: "r".repeat(178_400), timestamp: 2 },
+			] };
+			const { prompt } = buildPromptParts(context, true, undefined, undefined, undefined, {
+				spilloverPath,
+				writeSpillover: () => {
+					calls += 1;
+					fs.mkdirSync(path.dirname(spilloverPath), { recursive: true });
+					fs.writeFileSync(spilloverPath, "ORPHAN_SPILL");
+					return spilloverPath;
+				},
+			});
+			expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+			expect(calls).toBe(0);
+			expect(fs.existsSync(spilloverPath)).toBe(false);
+			const text = resourceText(prompt[0]);
+			expect(text).not.toContain("Full uncompacted older history");
+			expect(text).not.toContain(spilloverPath);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not write or emit an unfittable spillover notice", () => {
+		let calls = 0;
 		let doc: string | undefined;
-		const overlyLongPath = "/tmp/spill/" + "p".repeat(200_000) + ".md";
+		const overlyLongPath = `/tmp/spill/${"p".repeat(200_000)}.md`;
 		const { prompt } = buildPromptParts(dialogueOverflowContext(), true, undefined, undefined, undefined, {
+			spilloverPath: overlyLongPath,
+			writeSpillover: (content) => { calls += 1; doc = content; return overlyLongPath; },
+		});
+		const text = resourceText(prompt[0]);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(calls).toBe(0);
+		expect(doc).toBeUndefined();
+		expect(text).not.toContain("Full uncompacted older history");
+		expect(text).not.toContain(overlyLongPath);
+		expect(text).not.toContain("see spillover file");
+		expect(text).toMatch(/\[\.\.\. \d+ earlier entries omitted \.\.\.\]/u);
+	});
+
+	it("removes a spillover file when the writer returns a path whose notice cannot fit", () => {
+		const overlyLongPath = `/tmp/spill/${"p".repeat(200_000)}.md`;
+		let doc: string | undefined;
+		const removed: string[] = [];
+		const { prompt } = buildPromptParts(dialogueOverflowContext(), true, undefined, undefined, undefined, {
+			spilloverPath: "/tmp/spill/expected.md",
 			writeSpillover: (content) => { doc = content; return overlyLongPath; },
+			removeSpillover: (filePath) => { removed.push(filePath); },
 		});
 		const text = resourceText(prompt[0]);
 		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
 		expect(doc).toBeDefined();
+		expect(removed).toEqual([overlyLongPath]);
 		expect(text).not.toContain("Full uncompacted older history");
 		expect(text).not.toContain(overlyLongPath);
 		expect(text).not.toContain("see spillover file");
+	});
+
+	it("caps the head anchor and keeps newest turns before anchoring the earliest user goal", () => {
+		const context: Context = {
+			systemPrompt: "s".repeat(80_000),
+			messages: [
+				{ role: "user", content: `HEAD_ANCHOR_START${"h".repeat(85_000)}HEAD_ANCHOR_END`, timestamp: 1 },
+			],
+		};
+		for (let index = 0; index < 6; index++) {
+			context.messages.push(assistant([{ type: "text", text: `MIDDLE_ASSISTANT_${index}_START${"a".repeat(19_900)}MIDDLE_ASSISTANT_${index}_END` }]));
+			context.messages.push({ role: "user", content: `MIDDLE_USER_${index}_START${"u".repeat(19_900)}MIDDLE_USER_${index}_END`, timestamp: index * 2 + 2 });
+		}
+		context.messages.push(assistant([{ type: "text", text: `NEWEST_ASSISTANT_START${"n".repeat(16_000)}NEWEST_ASSISTANT_END` }]));
+		context.messages.push({ role: "user", content: `RECENT_USER_START${"r".repeat(4_000)}RECENT_USER_END`, timestamp: 50 });
+		context.messages.push({ role: "user", content: "CURRENT_REQUEST", timestamp: 99 });
+
+		const { prompt } = buildPromptParts(context, true);
+		const text = resourceText(prompt[0]);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(text).toContain("NEWEST_ASSISTANT_START");
+		expect(text).toContain("NEWEST_ASSISTANT_END");
+		expect(text).toContain("RECENT_USER_START");
+		expect(text).toContain("RECENT_USER_END");
+		expect(text).toContain("HEAD_ANCHOR_START");
+		expect(text).not.toContain("HEAD_ANCHOR_END");
+		expect(text).toMatch(/\[\.\.\. \d+ earlier entries omitted \.\.\.\]/u);
+		const anchor = /## User \[truncated\]\n`+\n([\s\S]*?)\n`+/u.exec(text);
+		expect(anchor).toBeTruthy();
+		expect(Buffer.byteLength(anchor![1]!)).toBe(4_096);
+	});
+
+	it("skips the head anchor when the newest turn and omission marker need the remaining budget", () => {
+		const newestBody = `NEWEST_START${"n".repeat(99_635 - "NEWEST_START".length - "NEWEST_END".length)}NEWEST_END`;
+		const context: Context = {
+			systemPrompt: "s".repeat(80_000),
+			messages: [
+				{ role: "user", content: `HEAD_ANCHOR_START${"h".repeat(85_000)}HEAD_ANCHOR_END`, timestamp: 1 },
+				{ role: "user", content: newestBody, timestamp: 2 },
+				{ role: "user", content: "CURRENT_REQUEST", timestamp: 99 },
+			],
+		};
+		const { prompt } = buildPromptParts(context, true);
+		const text = resourceText(prompt[0]);
+		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		expect(text).toContain("NEWEST_START");
+		expect(text).toContain("NEWEST_END");
+		expect(text).not.toContain("HEAD_ANCHOR_START");
 		expect(text).toMatch(/\[\.\.\. \d+ earlier entries omitted \.\.\.\]/u);
 	});
 
@@ -500,6 +609,7 @@ describe("conversation-first history budgeting", () => {
 		] };
 		let doc: string | undefined;
 		const { prompt } = buildPromptParts(context, true, undefined, undefined, undefined, {
+			spilloverPath: "/tmp/spill/newlines.md",
 			writeSpillover: (content) => { doc = content; return "/tmp/spill/newlines.md"; },
 		});
 		expect(promptBytes(prompt)).toBeLessThanOrEqual(LIMIT);
@@ -516,6 +626,21 @@ describe("conversation-first history budgeting", () => {
 });
 
 describe("context spillover files", () => {
+	it("resolves a deterministic spill path without writing to disk", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-spill-path-"));
+		try {
+			const first = resolveContextSpillPath("same-session", dir);
+			const second = resolveContextSpillPath("same-session", dir);
+			expect(first).toBe(second);
+			expect(path.dirname(first)).toBe(dir);
+			expect(path.basename(first)).toMatch(/^[0-9a-f]{32}\.md$/u);
+			expect(fs.readdirSync(dir)).toEqual([]);
+			expect(resolveContextSpillPath("other-session", dir)).not.toBe(first);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("protects the freshly written target and ignores unrelated markdown files while pruning", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-spill-prune-"));
 		try {

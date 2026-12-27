@@ -9,7 +9,7 @@ const MAX_PROMPT_BYTES = 180_000;
 const COMPACT_OLDER_TOOL_BYTES = 600;
 const COMPACT_OLDER_TOOL_HEAD_BYTES = 240;
 const COMPACT_OLDER_TOOL_TAIL_BYTES = 240;
-const HEAD_ANCHOR_MIN_BYTES = 8_192;
+const MAX_HEAD_ANCHOR_BYTES = 4_096;
 const ENTRY_SEPARATOR = "\n\n";
 const INSTRUCTION_PREFIX = "# Pi session instructions\n\n";
 const HISTORY_HEADING =
@@ -63,6 +63,13 @@ export interface PromptParts {
 	messageCount: number;
 }
 
+interface BuildPromptOptions {
+	extensionDelta?: boolean;
+	spilloverPath?: string;
+	writeSpillover?: (content: string) => string | undefined;
+	removeSpillover?: (path: string) => void;
+}
+
 interface HistoryEntry {
 	label: string;
 	body?: string;
@@ -78,7 +85,7 @@ export function buildPromptParts(
 	unseenStart?: number,
 	replayFrom?: number,
 	toolReference?: string,
-	options?: { extensionDelta?: boolean; writeSpillover?: (content: string) => string | undefined },
+	options?: BuildPromptOptions,
 ): PromptParts {
 	if (options?.extensionDelta) {
 		const start = unseenStart ?? 0;
@@ -163,7 +170,7 @@ export function buildPromptParts(
 	const withContextBytes = tailBytes(withContext);
 	const historyBudget = MAX_PROMPT_BYTES - instructionBytes - withContextBytes -
 		(instructions ? utf8Bytes(REQUEST_BOUNDARY) : 0);
-	const history = boundedSection(fresh ? HISTORY_HEADING : DELTA_HEADING, entries, historyBudget, options?.writeSpillover);
+	const history = boundedSection(fresh ? HISTORY_HEADING : DELTA_HEADING, entries, historyBudget, options);
 	let contextText = [instructionSection, history].filter(Boolean).join(REQUEST_BOUNDARY);
 	let prompt = history ? withContext : withoutHistory;
 	if (!contextText && prompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
@@ -213,7 +220,7 @@ function boundedSection(
 	heading: string,
 	entries: HistoryEntry[],
 	budget: number,
-	writeSpillover?: (content: string) => string | undefined,
+	options?: BuildPromptOptions,
 ): string {
 	if (entries.length === 0) return "";
 	const full = [heading, ...entries.map((entry) => renderEntry(entry))].join(ENTRY_SEPARATOR);
@@ -260,6 +267,7 @@ function boundedSection(
 		if (pinned[index]!.toolResult) remaining -= grow(index, remaining);
 	}
 
+	const { spilloverPath, writeSpillover, removeSpillover } = options ?? {};
 	const { entries: compactedOlder, compactedAny } = compactOlderToolEntries(olderEntries);
 	const costOf = (list: HistoryEntry[]): number =>
 		list.reduce((total, entry) => total + separatorBytes + utf8Bytes(renderEntry(entry)), 0);
@@ -267,7 +275,8 @@ function boundedSection(
 	const spilloverNeeded = olderEntries.length > 0 && (compactedAny || !allOlderFit);
 	let spillNoticeIncluded = false;
 	let notice: string | undefined;
-	if (spilloverNeeded && writeSpillover && remaining >= utf8Bytes(formatSpilloverNotice("")) + 1024) {
+	if (spilloverNeeded && writeSpillover && spilloverPath &&
+		remaining >= utf8Bytes(formatSpilloverNotice(spilloverPath)) + 1024) {
 		try {
 			const written = writeSpillover(spilloverDocument(olderEntries));
 			if (typeof written === "string" && written.trim().length > 0) {
@@ -277,6 +286,8 @@ function boundedSection(
 					spillNoticeIncluded = true;
 					remaining -= separatorBytes + utf8Bytes(candidate);
 					allOlderFit = costOf(compactedOlder) <= remaining;
+				} else {
+					removeSpillover?.(written);
 				}
 			}
 		} catch {
@@ -290,80 +301,67 @@ function boundedSection(
 			for (const entry of compactedOlder) older.push(renderEntry(entry));
 			remaining -= costOf(compactedOlder);
 		} else {
-			let anchored = false;
 			const headUserIndex = compactedOlder.findIndex((entry) => entry.label === "## User");
-			if (remaining >= HEAD_ANCHOR_MIN_BYTES && headUserIndex >= 0) {
-				const headEntry = compactedOlder[headUserIndex]!;
-				const markerReserve = separatorBytes + utf8Bytes(omissionMarker(compactedOlder.length, spillNoticeIncluded));
-				const fullHead = renderEntry(headEntry);
-				const fullHeadCost = separatorBytes + utf8Bytes(fullHead);
-				let chosenHead: string | undefined;
-				let chosenCost = 0;
-				if (fullHeadCost + markerReserve <= remaining) {
-					chosenHead = fullHead;
-					chosenCost = fullHeadCost;
-				} else if (headEntry.body !== undefined) {
-					const headCap = Math.min(4_096, Math.floor(remaining * 0.15));
-					const keptHead = headUtf8(headEntry.body, headCap);
-					if (keptHead) {
-						const truncatedHead = renderEntry(headEntry, keptHead);
-						const cost = separatorBytes + utf8Bytes(truncatedHead);
-						if (cost + markerReserve <= remaining) {
-							chosenHead = truncatedHead;
-							chosenCost = cost;
-						}
+			const marker = (count: number) => omissionMarker(count, spillNoticeIncluded);
+			const markerReserve = separatorBytes + utf8Bytes(marker(compactedOlder.length));
+			const includeMarker = remaining >= markerReserve;
+			if (includeMarker) remaining -= markerReserve;
+			const tail: string[] = [];
+			let includedTail = 0;
+			for (let index = compactedOlder.length - 1; index > headUserIndex; index--) {
+				const entry = compactedOlder[index]!;
+				const whole = renderEntry(entry);
+				const size = separatorBytes + utf8Bytes(whole);
+				if (size <= remaining) {
+					tail.unshift(whole);
+					remaining -= size;
+					includedTail += 1;
+					continue;
+				}
+				if (tail.length === 0 && entry.body !== undefined) {
+					const available = remaining - separatorBytes - utf8Bytes(renderEntry(entry, ""));
+					const kept = tailUtf8(entry.body, available);
+					if (kept) {
+						const partial = renderEntry(entry, kept);
+						tail.unshift(partial);
+						remaining -= separatorBytes + utf8Bytes(partial);
+						includedTail += 1;
 					}
 				}
-				if (chosenHead !== undefined) {
-					remaining -= chosenCost + markerReserve;
-					const tail: string[] = [];
-					let includedTail = 0;
-					for (let index = compactedOlder.length - 1; index > headUserIndex; index--) {
-						const entry = compactedOlder[index]!;
-						const whole = renderEntry(entry);
-						const size = separatorBytes + utf8Bytes(whole);
-						if (size <= remaining) {
-							tail.unshift(whole);
-							remaining -= size;
-							includedTail += 1;
-							continue;
+				break;
+			}
+			let chosenHead: string | undefined;
+			if (remaining > 0 && headUserIndex >= 0) {
+				const headEntry = compactedOlder[headUserIndex]!;
+				if (headEntry.body === undefined) {
+					const head = renderEntry(headEntry);
+					if (separatorBytes + utf8Bytes(head) <= remaining) chosenHead = head;
+				} else {
+					const fullHead = renderEntry(headEntry);
+					if (utf8Bytes(headEntry.body) <= MAX_HEAD_ANCHOR_BYTES &&
+						separatorBytes + utf8Bytes(fullHead) <= remaining) {
+						chosenHead = fullHead;
+					} else {
+						const overhead = separatorBytes + utf8Bytes(renderEntry(headEntry, ""));
+						const headCap = Math.min(MAX_HEAD_ANCHOR_BYTES, remaining - overhead);
+						const keptHead = headCap > 0 ? headUtf8(headEntry.body, headCap) : "";
+						if (keptHead) {
+							const truncatedHead = renderEntry(headEntry, keptHead);
+							if (separatorBytes + utf8Bytes(truncatedHead) <= remaining) chosenHead = truncatedHead;
 						}
-						if (tail.length === 0 && entry.body !== undefined) {
-							const available = remaining - separatorBytes - utf8Bytes(renderEntry(entry, ""));
-							const kept = tailUtf8(entry.body, available);
-							if (kept) {
-								const partial = renderEntry(entry, kept);
-								tail.unshift(partial);
-								remaining -= separatorBytes + utf8Bytes(partial);
-								includedTail += 1;
-							}
-						}
-						break;
 					}
-					anchored = true;
-					older.push(chosenHead);
-					const omittedTotal = compactedOlder.length - 1 - includedTail;
-					if (omittedTotal > 0) older.push(omissionMarker(omittedTotal, spillNoticeIncluded));
-					older.push(...tail);
 				}
 			}
-			if (!anchored) {
-				for (let index = compactedOlder.length - 1; index >= 0; index--) {
-					const entry = compactedOlder[index]!;
-					const whole = renderEntry(entry);
-					const size = separatorBytes + utf8Bytes(whole);
-					if (size <= remaining) {
-						older.unshift(whole);
-						remaining -= size;
-						continue;
-					}
-					if (older.length === 0 && entry.body !== undefined) {
-						const available = remaining - separatorBytes - utf8Bytes(renderEntry(entry, ""));
-						const kept = tailUtf8(entry.body, available);
-						if (kept) older.unshift(renderEntry(entry, kept));
-					}
-					break;
-				}
+			if (chosenHead !== undefined) {
+				remaining -= separatorBytes + utf8Bytes(chosenHead);
+				older.push(chosenHead);
+				const omittedTotal = compactedOlder.length - 1 - includedTail;
+				if (includeMarker && omittedTotal > 0) older.push(marker(omittedTotal));
+				older.push(...tail);
+			} else {
+				const omittedTotal = compactedOlder.length - includedTail;
+				if (includeMarker && omittedTotal > 0) older.push(marker(omittedTotal));
+				older.push(...tail);
 			}
 		}
 	}

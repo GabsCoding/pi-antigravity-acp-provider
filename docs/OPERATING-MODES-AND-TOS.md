@@ -91,11 +91,11 @@ Switching from a stateless provider to Gemini ACP mid-session preserves 100% of 
 
 1. **Protect instructions and the current request.** System instructions, the current Pi request, and image attachments are never trimmed. If the instructions and current request alone cannot fit within `180 KB`, the prompt fails and asks you to shorten them instead of truncating.
 2. **Compact older tool payloads first.** Non-pinned tool calls and tool results larger than `600` bytes retain a `240`-byte head and `240`-byte tail plus an explicit omitted-byte marker. This happens before any user or assistant turn is dropped.
-3. **Anchor the earliest user goal.** If the prompt still exceeds the budget, the earliest `User` message becomes a head anchor when space allows, and the newest entries fill the remaining space newest-first. Middle history is omitted with an explicit marker.
+3. **Allocate newest history first, with a bounded earliest-goal anchor.** If the prompt still exceeds the budget, the newest entries fill the remaining space newest-first. The earliest `User` message becomes a head anchor only when space remains after the newest entries and omission marker; it is capped at `4,096` bytes and skipped when the newest turn and marker need the remaining budget. Middle history is omitted with an explicit marker.
 4. **Keep the active tool turn coherent.** Active tool-loop entries stay pinned in the prompt so the current Pi tool turn remains coherent even when earlier bodies are compacted, but oversized pinned tool bodies can still be truncated when required to stay within the `180,000`-byte ACP prompt budget.
-5. **Spill older history to disk when budget allows.** When compaction or omission occurs, the older history is written best-effort to an indexed Markdown spillover file only when sufficient remaining prompt budget exists for the spillover notice, and the prompt then includes its path with guidance to use `read` or `pi_read` with `offset` and `limit` for exact older details.
+5. **Spill older history to disk when budget allows.** When compaction or omission occurs, the notice for the real spillover path is verified to fit the remaining prompt budget before any file is written; if it does not fit, no spillover file is written and the omission marker has no spillover reference. When it fits, the older history is written best-effort to an indexed Markdown spillover file and the prompt includes its path with guidance to use `read` or `pi_read` with `offset` and `limit` for exact older details.
 
-After the system instructions and framing, the practical budget for conversation history is roughly `105 KB`, depending on the active profile and instructions. Pure dialogue beyond that budget keeps the newest turns in the prompt and spills older history to the indexed file when space permits; Pi's own transcript remains complete and 100% lossless, while the outgoing ACP payload is bounded.
+After the system instructions and framing, the practical budget for conversation history is roughly `105 KB`, depending on the active profile and instructions. Pure dialogue beyond that budget keeps the newest turns first in the prompt (with a capped earliest-goal anchor when it fits) and spills older history to the indexed file when space permits; Pi's own transcript remains complete and 100% lossless, while the outgoing ACP payload is bounded.
 
 ### Spillover files
 
@@ -104,7 +104,7 @@ After the system instructions and framing, the practical budget for conversation
 - The directory is created with mode `0o700`; each file is written with mode `0o600`.
 - Files are named from the SHA-256 of the scoped session/binding key plus `.md`.
 - Each file starts with an index mapping entries to `L<start>-L<end>` line ranges.
-- Spillover writes are best-effort and only emitted when the remaining prompt budget can fit the spillover notice plus reserve; a failure never fails the prompt. A binding's file is removed when the binding is cleaned up, and the directory is pruned after 64 retained files or 7 days.
+- Spillover writes are best-effort: the real-path notice must fit the remaining prompt budget plus reserve before the file is written; otherwise no spillover file is written, and a file whose returned path later proves unfittable is removed. A failure never fails the prompt. A binding's file is removed when the binding is cleaned up, and the directory is pruned after 64 retained files or 7 days.
 
 ## Google Antigravity Additional Terms (Section 6) — Transparent Notice
 

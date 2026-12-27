@@ -15,9 +15,13 @@ function spillFileName(sessionKey: string): string {
 	return `${createHash("sha256").update(sessionKey).digest("hex").slice(0, 32)}.md`;
 }
 
+export function resolveContextSpillPath(sessionKey: string, dir = resolveContextSpillDir()): string {
+	return path.join(dir, spillFileName(sessionKey));
+}
+
 export function writeContextSpillFile(sessionKey: string, content: string, dir = resolveContextSpillDir()): string {
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-	const target = path.join(dir, spillFileName(sessionKey));
+	const target = resolveContextSpillPath(sessionKey, dir);
 	const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
 	try {
 		fs.writeFileSync(temporary, content, { mode: 0o600 });
@@ -35,7 +39,7 @@ export function writeContextSpillFile(sessionKey: string, content: string, dir =
 
 export function removeContextSpillFile(sessionKey: string, dir = resolveContextSpillDir()): void {
 	try {
-		fs.rmSync(path.join(dir, spillFileName(sessionKey)), { force: true });
+		fs.rmSync(resolveContextSpillPath(sessionKey, dir), { force: true });
 	} catch { /* best-effort cleanup */ }
 }
 

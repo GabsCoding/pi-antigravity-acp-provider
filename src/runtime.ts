@@ -67,7 +67,7 @@ import {
 } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
 import { type PromptParts, buildPromptParts, currentSystemInstructions } from "./stream/context.js";
-import { removeContextSpillFile, writeContextSpillFile } from "./stream/context-spill.js";
+import { removeContextSpillFile, resolveContextSpillPath, writeContextSpillFile } from "./stream/context-spill.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { usageFromPrompt } from "./stream/usage.js";
 import { RuntimeMetrics } from "./status.js";
@@ -854,10 +854,11 @@ export class AntigravityRuntime {
 					unseenStart += 1;
 				}
 				const toolReference = fresh && !binding.features.eager ? binding.bridge?.toolParameterSummary() : undefined;
+				const spillKey = `${binding.piSessionId ?? key}:${binding.instanceId}`;
 				const parts = adaptPromptToCapabilities(
 					buildPromptParts(context, fresh, unseenStart, replayFrom, toolReference, {
+						spilloverPath: resolveContextSpillPath(spillKey),
 						writeSpillover: (content) => {
-							const spillKey = `${binding.piSessionId ?? key}:${binding.instanceId}`;
 							try {
 								const written = writeContextSpillFile(spillKey, content);
 								if (written) binding.spillKey = spillKey;
@@ -865,6 +866,10 @@ export class AntigravityRuntime {
 							} catch {
 								return undefined;
 							}
+						},
+						removeSpillover: () => {
+							binding.spillKey = undefined;
+							removeContextSpillFile(spillKey);
 						},
 					}),
 					binding.initialize,
