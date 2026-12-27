@@ -11,16 +11,16 @@
   "contributors": [
     {
       "name": "Gabriel Enriquez Sosa",
-      "url": "https://github.com/GabrielEnriquezSosa"
+      "url": "https://github.com/GabsCoding"
     }
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/GabrielEnriquezSosa/pi-antigravity-acp-provider.git"
+    "url": "git+https://github.com/GabsCoding/pi-antigravity-acp-provider.git"
   },
-  "homepage": "https://github.com/GabrielEnriquezSosa/pi-antigravity-acp-provider#readme",
+  "homepage": "https://github.com/GabsCoding/pi-antigravity-acp-provider#readme",
   "bugs": {
-    "url": "https://github.com/GabrielEnriquezSosa/pi-antigravity-acp-provider/issues"
+    "url": "https://github.com/GabsCoding/pi-antigravity-acp-provider/issues"
   },
   "keywords": [
     "pi-package",

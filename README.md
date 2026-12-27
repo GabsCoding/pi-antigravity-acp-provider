@@ -19,13 +19,13 @@ A [Pi](https://github.com/earendil-works/pi) provider for **Google Antigravity**
 2. **Install this fork in Pi / Gentle Shell** from Git:
 
    ```bash
-   pi install git+https://github.com/GabrielEnriquezSosa/pi-antigravity-acp-provider
+   pi install git+https://github.com/GabsCoding/pi-antigravity-acp-provider
    ```
 
    Or run from a local clone:
 
    ```bash
-   git clone https://github.com/GabrielEnriquezSosa/pi-antigravity-acp-provider.git
+   git clone https://github.com/GabsCoding/pi-antigravity-acp-provider.git
    cd pi-antigravity-acp-provider
    npm install
    pi --no-extensions -e ./extensions/index.ts
