@@ -34,6 +34,8 @@ interface LedgerFile {
 }
 
 const MAX_RECORDS = 32;
+const RENAME_RETRIES = 3;
+const RENAME_RETRY_MS = 15;
 
 export function resolveLedgerPath(): string {
 	return path.join(resolveConfigRoot(), "background-runs.json");
@@ -64,6 +66,21 @@ function isRecord(value: unknown): value is RunRecord {
 	);
 }
 
+/** Windows refuses to replace a file that a scanner or a sibling process briefly holds open. */
+function renameWithRetry(from: string, to: string): void {
+	for (let retries = 0; ; retries += 1) {
+		try {
+			fs.renameSync(from, to);
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			const transient = process.platform === "win32" && (code === "EPERM" || code === "EBUSY");
+			if (!transient || retries >= RENAME_RETRIES) throw error;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RENAME_RETRY_MS);
+		}
+	}
+}
+
 function writeLedger(file: string, ledger: LedgerFile): void {
 	const dir = path.dirname(file);
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -71,7 +88,7 @@ function writeLedger(file: string, ledger: LedgerFile): void {
 	const runs = ledger.runs.slice(-MAX_RECORDS);
 	try {
 		fs.writeFileSync(tmp, `${JSON.stringify({ runs }, null, 2)}\n`, { mode: 0o600 });
-		fs.renameSync(tmp, file);
+		renameWithRetry(tmp, file);
 	} catch {
 		try {
 			fs.rmSync(tmp, { force: true });
@@ -134,6 +151,7 @@ function readBootId(): string | undefined {
 	} catch {
 		// Without a boot id, ownership falls back to the pid check.
 	}
+	// win32 has no cheap boot id: use pid liveness, since os.uptime()-derived boot times break on NTP clock steps.
 	return undefined;
 }
 

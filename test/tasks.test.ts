@@ -1,7 +1,7 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { promises as fsPromises } from "node:fs";
-import { mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import fs, { promises as fsPromises } from "node:fs";
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +17,8 @@ import {
 	recordRunStart,
 } from "../src/tasks/ledger.js";
 import {
+	isPathInside,
+	isSafeConversationId,
 	listArtifacts,
 	listTaskLogs,
 	openPath,
@@ -37,6 +39,8 @@ const spawnMock = vi.hoisted(() => ({
 	child: undefined as unknown,
 	factory: undefined as undefined | ((args: readonly unknown[]) => unknown),
 	calls: [] as unknown[][],
+	syncCalls: [] as unknown[][],
+	syncResult: (): unknown => ({ status: 0 }),
 }));
 
 vi.mock("node:child_process", async (importOriginal) => {
@@ -58,6 +62,13 @@ vi.mock("node:child_process", async (importOriginal) => {
 				return child as unknown as ReturnType<typeof actual.spawn>;
 			}
 			return actual.spawn(...args);
+		},
+		spawnSync: (...args: Parameters<typeof actual.spawnSync>) => {
+			if (spawnMock.active) {
+				spawnMock.syncCalls.push(args);
+				return spawnMock.syncResult() as ReturnType<typeof actual.spawnSync>;
+			}
+			return actual.spawnSync(...args);
 		},
 	};
 });
@@ -100,6 +111,14 @@ function resetSpawnMock(): void {
 	spawnMock.child = undefined;
 	spawnMock.factory = undefined;
 	spawnMock.calls = [];
+	spawnMock.syncCalls = [];
+	spawnMock.syncResult = () => ({ status: 0 });
+}
+
+function setPlatform(value: NodeJS.Platform): () => void {
+	const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+	Object.defineProperty(process, "platform", { value, configurable: true });
+	return () => Object.defineProperty(process, "platform", descriptor);
 }
 
 describe("BackgroundRegistry", () => {
@@ -167,6 +186,48 @@ describe("BackgroundRegistry", () => {
 		// @ts-expect-error A structural thenable is rejected even when it is not a PromiseLike.
 		expect(() => withBackgroundRegistry(registry, thenable)).toThrow(/synchronous/);
 		expect(withBackgroundRegistry(registry, () => ({ then: 123 }))).toEqual({ then: 123 });
+	});
+
+	it("reports a throwing then getter as an asynchronous callback", () => {
+		const hostile = () => ({
+			get then(): unknown {
+				throw new Error("getter boom");
+			},
+		});
+		expect(() => withBackgroundRegistry(new BackgroundRegistry(), hostile as () => unknown as () => string)).toThrow(
+			new TypeError("withBackgroundRegistry requires a synchronous callback"),
+		);
+	});
+
+	it("neutralizes later rejections of a rejected asynchronous callback", async () => {
+		const registry = new BackgroundRegistry();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const rejecting = async () => {
+				await Promise.resolve();
+				throw new Error("late promise rejection");
+			};
+			const rejectingThenable = () => {
+				const inner = Promise.reject(new Error("thenable rejection"));
+				return { then: inner.then.bind(inner) };
+			};
+			const throwingThenable = () => ({
+				then() {
+					throw new Error("then threw");
+				},
+			});
+			for (const callback of [rejecting, rejectingThenable, throwingThenable]) {
+				expect(() => withBackgroundRegistry(registry, callback as unknown as () => string)).toThrow(
+					new TypeError("withBackgroundRegistry requires a synchronous callback"),
+				);
+			}
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.removeListener("unhandledRejection", onUnhandled);
+		}
 	});
 });
 
@@ -289,6 +350,36 @@ describe("paths", () => {
 		expect(await listArtifacts("../outside")).toEqual([]);
 		expect(await listArtifacts("escape-link")).toEqual([]);
 		expect((await listArtifacts("conv-1")).map((entry) => entry.name)).toEqual(["chart.png"]);
+	});
+
+	it("rejects conversation ids that Windows reserves or rewrites", () => {
+		for (const id of ["CON", "nul", "Prn", "AUX", "com1.log", "lpt9", "CON.txt", "nul.json", "abc.", "abc "]) {
+			expect(isSafeConversationId(id), id).toBe(false);
+		}
+		for (const id of ["console", "conv-123", "com10", "com0", "my.con", "a b"]) {
+			expect(isSafeConversationId(id), id).toBe(true);
+		}
+	});
+
+	it("compares path containment case-insensitively only on Windows", () => {
+		const stateRoot = ["C:", "Users", "Me", "brain"].join(path.sep);
+		const mixedRoot = ["c:", "users", "ME", "Brain"].join(path.sep);
+		const restoreWindows = setPlatform("win32");
+		try {
+			expect(isPathInside(mixedRoot, stateRoot)).toBe(true);
+			expect(isPathInside(`${mixedRoot}${path.sep}conv-1`, stateRoot)).toBe(true);
+			expect(isPathInside(`${mixedRoot}-sibling`, stateRoot)).toBe(false);
+		} finally {
+			restoreWindows();
+		}
+		const restoreLinux = setPlatform("linux");
+		try {
+			expect(isPathInside(`${stateRoot}${path.sep}conv-1`, stateRoot)).toBe(true);
+			expect(isPathInside(mixedRoot, stateRoot)).toBe(false);
+			expect(isPathInside(`${mixedRoot}${path.sep}conv-1`, stateRoot)).toBe(false);
+		} finally {
+			restoreLinux();
+		}
 	});
 
 	it("excludes symlinked task logs that escape the task directory", async () => {
@@ -475,6 +566,15 @@ describe("writeTranscriptFile", () => {
 });
 
 describe("ask tool headless hardening", () => {
+	// Windows refuses to spawn an unresolved agy, so name one explicitly for the mocked spawns.
+	beforeEach(() => {
+		vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", path.resolve("agy.exe"));
+	});
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
 	it("redacts credentials from stderr on failed runs", async () => {
 		spawnMock.active = true;
 		const child = fakeSpawnedChild();
@@ -791,6 +891,107 @@ describe("ask tool headless hardening", () => {
 			if (descriptor) Object.defineProperty(process, "platform", descriptor);
 		}
 	});
+
+	async function mockedAsk() {
+		spawnMock.active = true;
+		const child = fakeSpawnedChild();
+		spawnMock.factory = () => child;
+		try {
+			const { tool, ctx } = askFixture();
+			const pending = tool.execute("call", { prompt: "x" }, new AbortController().signal, () => {}, ctx as never);
+			child.emit("close", 0);
+			const result = await pending;
+			return { result, calls: spawnMock.calls };
+		} finally {
+			resetSpawnMock();
+		}
+	}
+
+	it("hides the console window of the spawned agy", async () => {
+		expect((await mockedAsk()).calls[0]?.[2]).toMatchObject({ windowsHide: true, detached: true, shell: false });
+	});
+
+	it("resolves bare agy to a PATH executable on Windows, never a shim or a relative entry", async () => {
+		const root = await mkdtemp(path.join(os.tmpdir(), "acp-agy-bin-"));
+		const dir = async (name: string, file: string) => {
+			const target = path.join(root, name);
+			await mkdir(target);
+			await writeFile(path.join(target, file), "");
+			return target;
+		};
+		const relative = path.relative(process.cwd(), await dir("relative", "agy.exe"));
+		const shim = await dir("shim", "agy.cmd");
+		const com = await dir("com", "agy.com");
+		const exe = await dir("exe", "agy.exe");
+		const commandFor = async (entries: string[]) => {
+			vi.stubEnv("PATH", entries.join(path.delimiter));
+			return (await mockedAsk()).calls[0]?.[0];
+		};
+		vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", undefined);
+		let restore = setPlatform("win32");
+		try {
+			expect(await commandFor(["", relative, shim, exe, com])).toBe(path.join(exe, "agy.exe"));
+			expect(await commandFor([com, exe])).toBe(path.join(com, "agy.com"));
+			for (const entries of [[], ["", relative], [shim]]) {
+				vi.stubEnv("PATH", entries.join(path.delimiter));
+				const { result, calls } = await mockedAsk();
+				expect(calls).toEqual([]);
+				expect(result.isError).toBe(true);
+				expect(textOf(result)).toBe(
+					"agy executable not found in absolute PATH entries on Windows; install agy.exe or set PI_ANTIGRAVITY_AGY_BIN",
+				);
+			}
+			vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", "custom-agy");
+			expect(await commandFor([exe])).toBe("custom-agy");
+			vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", undefined);
+			restore();
+			restore = setPlatform("linux");
+			expect(await commandFor([exe])).toBe("agy");
+		} finally {
+			restore();
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		["succeeds", () => ({ status: 0 }), 0],
+		["exits non-zero", () => ({ status: 128 }), 1],
+		["cannot run", () => ({ status: null, error: new Error("ENOENT") }), 1],
+		[
+			"throws",
+			() => {
+				throw new Error("spawnSync failed");
+			},
+			1,
+		],
+	] as const)("kills the Windows tree synchronously from the exit hook when taskkill %s", async (_name, syncResult, kills) => {
+		const restore = setPlatform("win32");
+		spawnMock.active = true;
+		spawnMock.syncResult = syncResult;
+		const child = fakeSpawnedChild(333);
+		spawnMock.factory = () => child;
+		const baseline = process.listeners("exit");
+		try {
+			const { tool, ctx } = askFixture();
+			const pending = tool.execute("call", { prompt: "x" }, new AbortController().signal, () => {}, ctx as never);
+			const hooks = process.listeners("exit").filter((listener) => !baseline.includes(listener));
+			expect(hooks).toHaveLength(1);
+			hooks[0]!.call(process, 0);
+			expect(spawnMock.syncCalls).toEqual([
+				["taskkill", ["/PID", "333", "/T", "/F"], { windowsHide: true, timeout: 1_000, stdio: "ignore" }],
+			]);
+			expect(spawnMock.calls.filter(([command]) => command === "taskkill")).toEqual([]);
+			expect(child.kill.mock.calls).toEqual(Array.from({ length: kills }, () => ["SIGKILL"]));
+			child.emit("close", 1);
+			await pending;
+		} finally {
+			for (const listener of process.listeners("exit")) {
+				if (!baseline.includes(listener)) process.removeListener("exit", listener);
+			}
+			resetSpawnMock();
+			restore();
+		}
+	});
 });
 
 describe("background run ledger", () => {
@@ -881,6 +1082,45 @@ describe("background run ledger", () => {
 		const bootId = listRunRecords(ledger)[0]?.bootId;
 		expect(bootId).toBe(currentBootId());
 		if (process.platform === "linux" || process.platform === "darwin") expect(bootId).toBeTruthy();
+	});
+
+	it("retries a transiently locked ledger rename on Windows", async () => {
+		recordRunStart({ id: "bg_locked", prompt: "p" }, ledger);
+		const restore = setPlatform("win32");
+		const locked = () => {
+			throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+		};
+		const rename = vi.spyOn(fs, "renameSync").mockImplementationOnce(locked).mockImplementationOnce(locked);
+		try {
+			recordRunFinished("bg_locked", ledger);
+			expect(rename).toHaveBeenCalledTimes(3);
+			expect(listRunRecords(ledger)[0]?.status).toBe("done");
+			expect(await readdir(path.dirname(ledger))).toEqual([path.basename(ledger)]);
+		} finally {
+			rename.mockRestore();
+			restore();
+		}
+	});
+
+	it.each([
+		["win32", "EPERM", 4],
+		["win32", "ENOSPC", 1],
+		["linux", "EBUSY", 1],
+	] as const)("leaves no temp file when the rename keeps failing (%s %s)", async (platform, code, attempts) => {
+		recordRunStart({ id: "bg_stuck", prompt: "p" }, ledger);
+		const restore = setPlatform(platform);
+		const rename = vi.spyOn(fs, "renameSync").mockImplementation(() => {
+			throw Object.assign(new Error(code), { code });
+		});
+		try {
+			expect(() => recordRunFinished("bg_stuck", ledger)).not.toThrow();
+			expect(rename).toHaveBeenCalledTimes(attempts);
+			expect(await readdir(path.dirname(ledger))).toEqual([path.basename(ledger)]);
+			expect(listRunRecords(ledger)[0]?.status).toBe("running");
+		} finally {
+			rename.mockRestore();
+			restore();
+		}
 	});
 
 	it("tolerates a malformed ledger", async () => {

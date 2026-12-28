@@ -192,7 +192,18 @@ export function withBackgroundRegistry<T>(registry: BackgroundRegistry, run: (()
 	activeRegistry = registry;
 	try {
 		const result = run();
-		if (typeof (result as { then?: unknown } | null | undefined)?.then === "function") {
+		let thenable = false;
+		try {
+			if (typeof (result as { then?: unknown } | null | undefined)?.then === "function") {
+				thenable = true;
+				// The result is discarded, so its later rejection must not become an unhandledRejection.
+				(result as { then: (onFulfilled?: unknown, onRejected?: () => void) => unknown }).then(undefined, () => {});
+			}
+		} catch {
+			// A throwing `then` getter or call must not replace the TypeError below.
+			thenable = true;
+		}
+		if (thenable) {
 			throw new TypeError("withBackgroundRegistry requires a synchronous callback");
 		}
 		return result;

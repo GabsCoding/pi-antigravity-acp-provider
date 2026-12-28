@@ -63,14 +63,20 @@ function brainRoot(): string {
 	return path.join(resolveAgyStateRoot(), "brain");
 }
 
-function isSafeConversationId(id: string): boolean {
+// Windows resolves these names to devices in any directory, with or without an extension.
+const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+export function isSafeConversationId(id: string): boolean {
 	return (
 		id.length > 0 &&
 		id !== "." &&
 		!id.includes("..") &&
 		!id.includes("/") &&
 		!id.includes("\\") &&
-		!id.includes("\0")
+		!id.includes("\0") &&
+		!WINDOWS_DEVICE_NAME.test(id) &&
+		// Windows strips trailing dots and spaces, so such an id would alias another directory.
+		!/[. ]$/.test(id)
 	);
 }
 
@@ -128,7 +134,11 @@ function mediaFor(file: string): string {
 	return MEDIA_BY_EXTENSION[path.extname(file).toLowerCase()] ?? "application/octet-stream";
 }
 
-function isPathInside(candidate: string, root: string): boolean {
+export function isPathInside(candidate: string, root: string): boolean {
+	if (process.platform === "win32") {
+		candidate = candidate.toLowerCase();
+		root = root.toLowerCase();
+	}
 	return candidate === root || candidate.startsWith(`${root}${path.sep}`);
 }
 

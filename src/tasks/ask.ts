@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -29,9 +29,28 @@ const signaledGroups = new WeakMap<ChildProcess, number>();
 export type AgyMode = "accept-edits" | "auto" | "plan";
 export type IncludeContext = "none" | "digest" | "full";
 
-function agyBinary(): string {
+/** Undefined when Windows has no trusted agy: spawning the bare name would search the cwd first. */
+function agyBinary(): string | undefined {
 	const override = process.env.PI_ANTIGRAVITY_AGY_BIN?.trim();
-	return override && override.length > 0 ? override : "agy";
+	const binary = override && override.length > 0 ? override : "agy";
+	return process.platform === "win32" && binary === "agy" ? findWindowsAgy() : binary;
+}
+
+/** Only real executables: a .cmd/.bat shim needs cmd.exe, which would interpret the untrusted prompt. */
+function findWindowsAgy(): string | undefined {
+	for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
+		// The child may run in another cwd, so relative entries are not trustworthy.
+		if (!path.isAbsolute(directory)) continue;
+		for (const name of ["agy.exe", "agy.com"]) {
+			const candidate = path.join(directory, name);
+			try {
+				if (fs.statSync(candidate).isFile()) return candidate;
+			} catch {
+				// Not in this directory.
+			}
+		}
+	}
+	return undefined;
 }
 
 function trimIncompleteUtf8(buffer: Buffer): Buffer {
@@ -335,7 +354,13 @@ interface StartInput {
 	signal?: AbortSignal | undefined;
 }
 
-function startAgy(input: StartInput): { child: ChildProcess; done: Promise<RunOutcome>; handle: RunHandle } {
+function startAgy(input: StartInput): { done: Promise<RunOutcome>; handle: RunHandle } {
+	const binary = agyBinary();
+	if (binary === undefined) {
+		const text =
+			"agy executable not found in absolute PATH entries on Windows; install agy.exe or set PI_ANTIGRAVITY_AGY_BIN";
+		return { done: Promise.resolve({ status: "error", text, durationMs: 0 }), handle: { kill() {} } };
+	}
 	const args = ["-p", input.prompt, "--output-format", "json"];
 	if (input.model) args.push("--model", input.model);
 	if (input.conversationId) args.push("--conversation", input.conversationId);
@@ -346,11 +371,12 @@ function startAgy(input: StartInput): { child: ChildProcess; done: Promise<RunOu
 		args.push("--mode", input.mode);
 	}
 	const startedMs = Date.now();
-	const child = spawn(agyBinary(), args, {
+	const child = spawn(binary, args, {
 		cwd: input.cwd,
 		stdio: ["ignore", "pipe", "pipe"],
 		detached: true,
 		shell: false,
+		windowsHide: true,
 	});
 	const stdout = createCapture();
 	const stderr = createCapture();
@@ -360,7 +386,18 @@ function startAgy(input: StartInput): { child: ChildProcess; done: Promise<RunOu
 		const pid = child.pid;
 		if (pid === undefined) return;
 		if (process.platform === "win32") {
-			killWindowsTree(child, pid);
+			try {
+				// "exit" handlers cannot wait for an async spawn.
+				const result = spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+					windowsHide: true,
+					timeout: 1_000,
+					stdio: "ignore",
+				});
+				// A missing binary or a timeout is reported as a null status, not thrown.
+				if (result.status === 0) return;
+			} catch {
+				// fall back to the direct child kill below
+			}
 			try {
 				child.kill("SIGKILL");
 			} catch {
@@ -430,7 +467,7 @@ function startAgy(input: StartInput): { child: ChildProcess; done: Promise<RunOu
 			else finish("error", redactSecrets(body) || `agy exited with code ${code ?? "unknown"}`, conversationId);
 		});
 	});
-	return { child, done, handle: { kill } };
+	return { done, handle: { kill } };
 }
 
 export function registerAskTool(pi: ExtensionAPI, registry: BackgroundRegistry = backgroundRuns): void {
