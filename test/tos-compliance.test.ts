@@ -69,11 +69,11 @@ function privateEndpoints(text: string): string[] {
 	return PRIVATE_ENDPOINTS.filter((endpoint) => lower.includes(endpoint));
 }
 
-/** Finds content reads whose statement names the token file, directly or through a variable holding its path. */
+/** Finds content reads and opens whose statement names the token file, directly or through a variable holding its path. */
 function tokenFileReads(text: string): string[] {
 	const variables = [...text.matchAll(/\b(?:const|let|var)\s+(\w+)[^=;]*=[^;]*acp_token\.json/gu)].map((match) => match[1]);
 	const target = new RegExp(`acp_token\\.json|\\b(?:${["tokenPath", ...variables].join("|")})\\b`, "u");
-	return [...text.matchAll(/\b(?:readFileSync|readFile|createReadStream)\s*\([^;]*/gu)]
+	return [...text.matchAll(/\b(?:readFileSync|readFile|createReadStream|openSync|open)\s*\([^;]*/gu)]
 		.map((match) => match[0])
 		.filter((call) => target.test(call));
 }
@@ -104,6 +104,9 @@ describe("ToS compliance: source guardrails", () => {
 		'fs.readFileSync(path.join(directory, "acp_token.json"), "utf8");',
 		"await fs.promises.readFile(tokenPath);",
 		'const login = path.join(directory, "acp_token.json");\nfs.createReadStream(login);',
+		'const fd = fs.openSync(tokenPath, "r");',
+		'const handle = await fs.promises.open(tokenPath, "r");',
+		'fs.open(path.join(directory, "acp_token.json"), "r", callback);',
 	])("detects a token-file content read: %j", (text) => {
 		expect(tokenFileReads(text)).toHaveLength(1);
 	});

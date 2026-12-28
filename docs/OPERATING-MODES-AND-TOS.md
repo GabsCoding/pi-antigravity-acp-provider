@@ -81,7 +81,7 @@ Or set it in `config.json`:
 
 A missing or invalid `permissions` value resolves to `"default"`. An unreadable or corrupt config file also resolves to `"default"`, and additionally enables `readonly` and `full-delegation`.
 
-Earlier versions defaulted to `"yolo"` and could write it to `config.json` when any setting was saved. A saved value is kept after upgrading; run `/antigravity-acp permissions default` to reset it.
+Earlier versions defaulted to `"yolo"` and could write it to `config.json` when any setting was saved. A saved value is kept after upgrading; run `/antigravity-acp permissions default` to reset it. Automatic migration from another Pi profile (`~/.pi/agent`) or the legacy `gemini-acp-provider` directory never inherits `"yolo"`: it is downgraded to `"default"`, so `"yolo"` always requires explicit opt-in on the target profile.
 
 Available modes:
 

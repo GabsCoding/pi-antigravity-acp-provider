@@ -37,6 +37,7 @@ export type CredentialStorageReason =
 	| "explicit-override"
 	| "not-darwin"
 	| "no-token-file"
+	| "non-oauth-auth"
 	| "keychain-entry-present"
 	| "missing-keychain-entry";
 
@@ -88,8 +89,9 @@ export function resolveCredentialStorageDecision(
 	if (platform !== "darwin") return { env: {}, reason: "not-darwin" };
 
 	const tokenPath = options.tokenPath ?? path.join(resolveAntigravityAcpDirectory(env), "acp_token.json");
-	if (inspectAntigravityAuth(path.dirname(tokenPath), env).status !== "oauth-present") {
-		return { env: {}, reason: "no-token-file" };
+	const auth = inspectAntigravityAuth(path.dirname(tokenPath), env);
+	if (auth.status !== "oauth-present") {
+		return { env: {}, reason: auth.tokenFile ? "non-oauth-auth" : "no-token-file" };
 	}
 
 	const lookup = options.keychainEntry ?? defaultKeychainLookup;
@@ -127,6 +129,8 @@ export function describeCredentialStorage(options: CredentialStorageOptions = {}
 			return `${FORCE_FILE_STORAGE_ENV} set by the user`;
 		case "no-token-file":
 			return "server default (expected: no non-empty token file present)";
+		case "non-oauth-auth":
+			return "server default (expected: OAuth token file is not active for this profile)";
 		default:
 			return "server default (secure file)";
 	}

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	applyCredentialStorageEnvironment,
+	describeCredentialStorage,
 	FORCE_FILE_STORAGE_ENV,
 	KEYCHAIN_ACCOUNT,
 	KEYCHAIN_SERVICE,
@@ -88,16 +89,41 @@ describe("macOS credential storage selection", () => {
 	it("never probes the keychain without a non-empty token file", () => {
 		for (const content of [undefined, ""]) {
 			const lookup = vi.fn(() => false);
-			const decision = resolveCredentialStorageDecision({
+			const options = {
 				env: {},
-				platform: "darwin",
+				platform: "darwin" as const,
 				tokenPath: tokenPathWith(content),
 				keychainEntry: lookup,
-			});
-			expect(decision.env).toEqual({});
-			expect(decision.reason).toBe("no-token-file");
+			};
+			expect(resolveCredentialStorageDecision(options)).toEqual({ env: {}, reason: "no-token-file" });
+			expect(describeCredentialStorage(options)).toBe("server default (expected: no non-empty token file present)");
 			expect(lookup).not.toHaveBeenCalled();
 		}
+	});
+
+	const noTokenFile = ["no-token-file", "server default (expected: no non-empty token file present)"];
+	const nonOauthAuth = ["non-oauth-auth", "server default (expected: OAuth token file is not active for this profile)"];
+	const configured = JSON.stringify({ auth: { type: "oauth-personal" } });
+
+	it.each([
+		{ name: "configured settings without a token file", settings: configured, expected: noTokenFile },
+		{ name: "corrupt settings without a token file", settings: "{", expected: noTokenFile },
+		{ name: "corrupt settings with a token file", settings: "{", token: opaqueToken, expected: nonOauthAuth },
+		{ name: "an API key without a token file", apiKey: "key", expected: noTokenFile },
+		{ name: "an API key with a token file", apiKey: "key", token: opaqueToken, expected: nonOauthAuth },
+	])("reports the token file accurately for $name", ({ settings, token, apiKey, expected: [reason, description] }) => {
+		const tokenPath = tokenPathWith(token);
+		if (settings !== undefined) fs.writeFileSync(path.join(path.dirname(tokenPath), "settings.json"), settings);
+		const lookup = vi.fn(() => false);
+		const options = {
+			env: apiKey ? { GEMINI_API_KEY: apiKey } : {},
+			platform: "darwin" as const,
+			tokenPath,
+			keychainEntry: lookup,
+		};
+		expect(resolveCredentialStorageDecision(options)).toEqual({ env: {}, reason });
+		expect(describeCredentialStorage(options)).toBe(description);
+		expect(lookup).not.toHaveBeenCalled();
 	});
 
 	it("keeps the platform default outside macOS", () => {
@@ -181,12 +207,13 @@ describe("child environment resolution", () => {
 
 	it("keeps the server default when the child authenticates with its own API key", () => {
 		const lookup = vi.fn(() => false);
-		const decision = resolveCredentialStorageDecision({
+		const options = {
 			env: { GEMINI_HOME: homeWithToken(), GEMINI_API_KEY: "child-key" },
-			platform: "darwin",
+			platform: "darwin" as const,
 			keychainEntry: lookup,
-		});
-		expect(decision).toEqual({ env: {}, reason: "no-token-file" });
+		};
+		expect(resolveCredentialStorageDecision(options)).toEqual({ env: {}, reason: "non-oauth-auth" });
+		expect(describeCredentialStorage(options)).toBe("server default (expected: OAuth token file is not active for this profile)");
 		expect(lookup).not.toHaveBeenCalled();
 	});
 

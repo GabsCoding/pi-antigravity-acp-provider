@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -230,25 +231,45 @@ function migrateConfig(targetFile = resolveConfigPath()): void {
 
 	const defaultPiConfig = resolveDefaultPiConfigPath();
 	if (targetFile !== defaultPiConfig && fs.existsSync(defaultPiConfig)) {
-		copyConfig(defaultPiConfig, targetFile);
+		migrateConfigFile(defaultPiConfig, targetFile);
 		return;
 	}
 
 	const legacyGeminiConfig = resolveLegacyGeminiConfigPath();
 	if (fs.existsSync(legacyGeminiConfig)) {
-		copyConfig(legacyGeminiConfig, targetFile);
+		migrateConfigFile(legacyGeminiConfig, targetFile);
 		return;
 	}
 }
 
-function copyConfig(source: string, destination: string): void {
+/** Copies a valid config to a profile that has none. "yolo" is consent for the source profile only, so it is not inherited. */
+function migrateConfigFile(source: string, destination: string): void {
+	const state = inspectConfigFile(source);
+	if (state.status !== "ok") return;
+	const config = state.value.permissions === "yolo" ? { ...state.value, permissions: "default" } : state.value;
+	const contents = `${JSON.stringify(config, null, 2)}\n`;
+	const temporary = `${destination}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
 	try {
 		fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
-		fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
-		fs.chmodSync(destination, 0o600);
+		fs.writeFileSync(temporary, contents, { mode: 0o600, flag: "wx" });
+		try {
+			// Unlike a rename, a link fails if another process created the destination meanwhile.
+			fs.linkSync(temporary, destination);
+		} catch (error) {
+			if (!isHardLinkUnsupportedError(error)) throw error;
+			fs.writeFileSync(destination, contents, { mode: 0o600, flag: "wx" });
+		} finally {
+			fs.rmSync(temporary, { force: true });
+		}
 	} catch {
 		// Migration is best-effort; defaults remain available.
 	}
+}
+
+/** Filesystems such as exFAT have no hard links; the code they report depends on the platform. */
+function isHardLinkUnsupportedError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return code !== undefined && ["EPERM", "EOPNOTSUPP", "ENOTSUP", "EXDEV", "ENOSYS"].includes(code);
 }
 
 export function isPermissionMode(value: unknown): value is PermissionMode {

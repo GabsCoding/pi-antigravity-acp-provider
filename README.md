@@ -140,7 +140,7 @@ Native RDD/4R review tools (`gentle_review`, `gentle_review_capture`, `gentle_re
 
    `nativeCliPath` and `AGY_ACP_CLI` must be the absolute path to an executable `agy` CLI; an invalid path fails instead of falling back to another runtime or account. Set `AGY_ACP_CLI=""` to use the standalone runtime instead. See [Runtime selection](#runtime-selection).
 
-4. **Restart Gentle Shell / Pi and verify.** Run `/antigravity-acp setup` (or `/antigravity-acp doctor`) to verify auth and refresh discovered `antigravity-acp-cli` models, then pick an `antigravity-acp-cli` model in `/model`. You can also set the mode interactively with `/antigravity-acp orchestrator auto`.
+4. **Restart Gentle Shell / Pi and verify.** Run `/antigravity-acp setup` to verify the runtime and auth setup and refresh discovered `antigravity-acp-cli` models, then pick an `antigravity-acp-cli` model in `/model`. `/antigravity-acp doctor` only displays diagnostics; on the native `agy` backend it reports authentication as managed by `agy` and not checked. You can also set the mode interactively with `/antigravity-acp orchestrator auto`.
 
    For Pi auto-compaction, keep `"compaction": { "enabled": true }` in the host `settings.json` (`~/.gentle-shell/agent/settings.json` for Gentle Shell, `~/.pi/agent/settings.json` for vanilla Pi; Pi's default is `true`):
 
@@ -154,7 +154,7 @@ Native RDD/4R review tools (`gentle_review`, `gentle_review_capture`, `gentle_re
 
 > **Permission default:** `permissions` defaults to `"default"`, which asks before sensitive operations. `"yolo"` allows Antigravity-native commands and edits without confirmation and requires an explicit opt-in through `/antigravity-acp permissions yolo` or `config.json`. An invalid value or corrupt config fails closed to `"default"`. `full-delegation` automatically suppresses `--dangerously-skip-permissions`.
 >
-> **Upgrading:** earlier versions defaulted to `"yolo"` and could save it to `config.json`. A saved value is kept; run `/antigravity-acp permissions default` to reset it.
+> **Upgrading:** earlier versions defaulted to `"yolo"` and could save it to `config.json`. A saved value is kept; run `/antigravity-acp permissions default` to reset it. Automatic migration from another Pi profile (`~/.pi/agent`) or the legacy `gemini-acp-provider` directory never inherits `"yolo"`: it is downgraded to `"default"`, so `"yolo"` always requires explicit opt-in on the target profile.
 
 ## Commands
 
@@ -253,7 +253,7 @@ The provider uses the first match:
 
 This is the preferred backend, used automatically when `agy` is on `PATH`. The provider runs `agy acp` in the Pi session's working directory and uses the CLI's own credentials without touching the standalone runtime's login. `/antigravity-acp setup` probes the CLI. Pi tools use the same authenticated loopback HTTP MCP bridge as the standalone backend, and no `mcp_config.json` is needed.
 
-The native backend does not support managed updates, Pi-side quota checks or account changes, or cross-restart ACP session restoration. `/antigravity-acp logout` prints `agy` auth guidance instead of clearing credentials. Set `AGY_ACP_CLI=""` to use the standalone runtime; an invalid explicit CLI path fails rather than falling back.
+The native backend does not support managed updates, Pi-side quota checks, or account changes. Cross-restart ACP session restoration is attempted through `session/resume` or `session/load` only when the CLI advertises those capabilities; otherwise a fresh session starts. `/antigravity-acp logout` prints `agy` auth guidance instead of clearing credentials. Set `AGY_ACP_CLI=""` to use the standalone runtime; an invalid explicit CLI path fails rather than falling back.
 
 ### Standalone runtime discovery and environment
 

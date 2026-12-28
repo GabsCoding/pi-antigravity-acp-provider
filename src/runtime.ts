@@ -1312,7 +1312,8 @@ export class AntigravityRuntime {
 						const resumed = await connection.resumeSession(saved.acpSessionId, cwd, mcpServers, signal);
 						session = { sessionId: saved.acpSessionId, ...resumed };
 						restored = true;
-					} catch {
+					} catch (error) {
+						if (endsSessionRestore(error, signal)) throw error;
 						// Some Antigravity builds advertise the draft method before implementing it.
 					}
 				}
@@ -1321,7 +1322,8 @@ export class AntigravityRuntime {
 						const loaded = await connection.loadSession(saved.acpSessionId, cwd, mcpServers, signal);
 						session = { sessionId: saved.acpSessionId, ...loaded };
 						restored = true;
-					} catch {
+					} catch (error) {
+						if (endsSessionRestore(error, signal)) throw error;
 						this.removeSavedSession(saved.piSessionId);
 					}
 				}
@@ -2082,6 +2084,12 @@ async function raceAuthentication<T>(
 
 function isConnectionDead(connection: AntigravityAcpConnection): boolean {
 	return connection.closed === true || !connection.process.alive;
+}
+
+/** Whether a failed restore says nothing about the saved session, so it must be kept and not replaced. */
+function endsSessionRestore(error: unknown, signal: AbortSignal | undefined): boolean {
+	return signal?.aborted === true || (error instanceof AntigravityAcpError &&
+		(error.code === "auth" || error.code === "quota" || error.code === "aborted"));
 }
 
 function isAbort(error: unknown): boolean {

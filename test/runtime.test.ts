@@ -8,6 +8,7 @@ import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
+import { AntigravityAcpError } from "../src/acp/errors.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
 import { createAntigravityProvider } from "../src/provider.js";
 import {
@@ -288,6 +289,99 @@ describe("AntigravityRuntime", () => {
 			await firstRuntime.close();
 			fs.rmSync(directory, { recursive: true, force: true });
 		}
+	});
+
+	describe("failed session restore", () => {
+		type Restore = "resumeSession" | "loadSession";
+		type Failure = { error: Error; abort?: boolean };
+
+		/** Saves a session, then continues it on a new runtime whose restore methods fail as given. */
+		async function restoreWith(failures: Partial<Record<Restore, Failure>>) {
+			const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-runtime-restore-"));
+			const store = new AcpSessionStore(path.join(directory, "sessions.json"));
+			const calls: string[] = [];
+			const controller = new AbortController();
+			const connect = (options: ConstructorParameters<typeof AntigravityAcpConnection>[0]) =>
+				new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] });
+			const first = new AntigravityRuntime(connect, "yolo", store);
+			const second = new AntigravityRuntime((options) => {
+				const connection = connect(options);
+				for (const method of ["resumeSession", "loadSession"] as const) {
+					const original = connection[method].bind(connection);
+					connection[method] = async (...args) => {
+						calls.push(method);
+						const failure = failures[method];
+						if (!failure) return original(...args);
+						if (failure.abort) controller.abort();
+						throw failure.error;
+					};
+				}
+				const newSession = connection.newSession.bind(connection);
+				connection.newSession = (...args) => { calls.push("newSession"); return newSession(...args); };
+				return connection;
+			}, "yolo", store);
+			try {
+				const messages: Context["messages"] = [{ role: "user", content: "first", timestamp: 1 }];
+				const reply = await first.stream(model, { messages: [...messages] }, { sessionId: "persisted", apiKey: "test-key" }).stream.result();
+				expect(reply.stopReason).toBe("stop");
+				await first.close();
+				const saved = store.get("persisted");
+				expect(saved).toBeDefined();
+
+				const removeSaved = vi.spyOn(store, "remove");
+				messages.push(reply, { role: "user", content: "second", timestamp: 2 });
+				const result = await second.stream(model, { messages }, {
+					sessionId: "persisted", apiKey: "test-key", signal: controller.signal,
+				}).stream.result();
+				return { result, calls, saved, current: store.get("persisted"), removals: removeSaved.mock.calls.length };
+			} finally {
+				await first.close();
+				await second.close();
+				fs.rmSync(directory, { recursive: true, force: true });
+			}
+		}
+
+		const unsupported = { error: new AntigravityAcpError("protocol", "Antigravity ACP error -32601: Method not found") };
+		const terminal: Array<[string, Failure]> = [
+			...(["auth", "quota", "aborted"] as const).map((code): [string, Failure] =>
+				[code, { error: new AntigravityAcpError(code, `restore failed: ${code}`) }]),
+			["an ordinary error after the turn was aborted", { error: new Error("restore failed: closed"), abort: true }],
+		];
+
+		it.each(terminal)("propagates a resume failure without replacing the session: %s", async (_name, failure) => {
+			const { result, calls, saved, current, removals } = await restoreWith({ resumeSession: failure });
+			expect(calls).toEqual(["resumeSession"]);
+			expect(result.stopReason).toMatch(/^(?:error|aborted)$/u);
+			expect(result.errorMessage).toContain(failure.error.message);
+			expect(removals).toBe(0);
+			expect(current).toEqual(saved);
+		});
+
+		it.each(terminal)("propagates a load failure without replacing the session: %s", async (_name, failure) => {
+			const { result, calls, saved, current, removals } = await restoreWith({ resumeSession: unsupported, loadSession: failure });
+			expect(calls).toEqual(["resumeSession", "loadSession"]);
+			expect(result.stopReason).toMatch(/^(?:error|aborted)$/u);
+			expect(result.errorMessage).toContain(failure.error.message);
+			expect(removals).toBe(0);
+			expect(current).toEqual(saved);
+		});
+
+		it("loads the saved session when resume is unsupported", async () => {
+			const { result, calls, saved, current } = await restoreWith({ resumeSession: unsupported });
+			expect(calls).toEqual(["resumeSession", "loadSession"]);
+			expect(result.stopReason).toBe("stop");
+			expect(current?.acpSessionId).toBe(saved?.acpSessionId);
+		});
+
+		it("discards the saved session and starts a new one when it cannot be loaded", async () => {
+			const { result, calls, removals } = await restoreWith({
+				resumeSession: unsupported,
+				loadSession: { error: new AntigravityAcpError("protocol", "Antigravity ACP error -32002: Session not found") },
+			});
+			expect(calls).toEqual(["resumeSession", "loadSession", "newSession"]);
+			expect(removals).toBe(1);
+			expect(result.stopReason).toBe("stop");
+		});
 	});
 
 	it("recreates the ACP session when the owned Pi prefix changes", async () => {

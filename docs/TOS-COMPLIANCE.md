@@ -30,7 +30,7 @@ Section 6 permits "running the unmodified Antigravity harness through its suppor
 4. **`agy` on `PATH`**: the first executable found in an absolute `PATH` directory (`agy.exe` or `agy.com` on Windows). Empty and relative entries are ignored.
 5. **Standalone runtime**: the fallback when nothing above matches.
 
-An invalid `AGY_ACP_CLI` or `nativeCliPath` fails instead of silently selecting another runtime or account.
+A blank or whitespace-only `nativeCliPath` in `config.json` is treated as absent, so selection continues with the next step. Any non-empty invalid `AGY_ACP_CLI` or `nativeCliPath` fails instead of falling back to another runtime or account.
 
 ### Status of the standalone runtime
 
@@ -38,8 +38,8 @@ Google's [ACP documentation](https://antigravity.google/docs/ide/extensions/acp/
 
 The managed standalone runtime is an unmodified Google archive:
 
-- **Source:** archives are downloaded only from `https://dl.google.com/agy-extensions/releases/...`. Any other host or path is rejected (`src/acp/runtime-manifest.ts`).
-- **Verification:** `runtime-manifest.json` is signed with Ed25519 and pins each archive's URL, SHA-256, and size. The signing key belongs to the upstream provider project, not to Google.
+- **Source:** before download, each manifest archive URL must match `https://dl.google.com/agy-extensions/releases/...`; a manifest entry with any other host or path is rejected (`src/acp/runtime-manifest.ts`). The download itself uses standard HTTP redirect handling, so the final host is not re-checked; integrity is pinned by the signed hash and size below.
+- **Verification:** `runtime-manifest.json` is signed with Ed25519 and pins each archive's URL, SHA-256, and exact byte size. The downloaded bytes must match that hash and size (`src/acp/setup.ts`). The signing key belongs to the upstream provider project, not to Google.
 - **Registry cross-check:** releases are compared with the official [ACP Registry entry](https://github.com/agentclientprotocol/registry/tree/main/antigravity-acp). When both list the same version, their archive URLs must agree. When the registry is newer, the provider installs only the latest signed release.
 
 At the time of writing, the registry entry distributes the native CLI (`agy acp`), while the signed catalog covers earlier standalone releases through `1.5.2`. The standalone runtime is an official Google artifact, but it is no longer the registry's current distribution.
@@ -112,7 +112,7 @@ These points depend on how Google interprets Clause 6(b):
 1. **Pi context framing.** Pi's instructions are sent as prompt context under `# Pi session instructions`. Extensive host instructions could be read as an external harness directing the agent.
 2. **`full-delegation` isolation.** This mode uses supported mechanisms (`settings.json` and MCP), but it limits the coordinator's native writes and commands while Pi directs more of the orchestration. Prefer `auto` or `organic` unless you need the isolation.
 3. **Standalone fallback.** Google's documentation and the registry now center on `agy acp`. Install the official CLI to use the primary path.
-4. **Saved `yolo` settings.** Earlier versions defaulted to `"yolo"`, and saving any provider setting could write that value to `config.json`. Upgrading keeps the saved value, even if you never chose it. Check `permissions` in `config.json` and reset it with `/antigravity-acp permissions default`.
+4. **Saved `yolo` settings.** Earlier versions defaulted to `"yolo"`, and saving any provider setting could write that value to `config.json`. Upgrading keeps the saved value, even if you never chose it. Check `permissions` in `config.json` and reset it with `/antigravity-acp permissions default`. Automatic migration from another Pi profile (`~/.pi/agent`) or the legacy `gemini-acp-provider` directory never inherits `"yolo"`: it is downgraded to `"default"`, so `"yolo"` always requires explicit opt-in on the target profile.
 
 User configuration can also change this posture. Google can revise its terms at any time, so review them when you update `agy` or change modes.
 

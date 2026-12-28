@@ -297,6 +297,104 @@ describe("permission configuration", () => {
 		if (process.platform !== "win32") expect(fs.statSync(targetFile).mode & 0o777).toBe(0o600);
 	});
 
+	describe.each([
+		["default Pi", "antigravity-acp-provider"],
+		["legacy Gemini", "gemini-acp-provider"],
+	])("migrating the %s configuration", (_name, provider) => {
+		function migrationFrom(content: string) {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "permission-migration-"));
+			directories.push(root);
+			vi.spyOn(os, "homedir").mockReturnValue(path.join(root, "home"));
+			process.env.PI_CODING_AGENT_DIR = path.join(root, "custom");
+			const source = path.join(root, "home", ".pi", "agent", provider, "config.json");
+			fs.mkdirSync(path.dirname(source), { recursive: true });
+			fs.writeFileSync(source, content);
+			return { source, target: resolveConfigPath() };
+		}
+
+		const settings = {
+			runtimeUpdates: "manual", toolActivity: "full", orchestratorMode: "organic",
+			nativeCliPath: "/opt/agy", readonly: true, contextWindow: 600_000, disabledTools: ["bash"],
+		};
+
+		it.each([
+			["yolo", "default"],
+			["auto_edit", "auto_edit"],
+			["default", "default"],
+		])("turns permissions %s into %s and keeps the other settings", (permissions, expected) => {
+			const content = JSON.stringify({ permissions, ...settings });
+			const { source, target } = migrationFrom(content);
+			expect(loadConfig()).toMatchObject({ ...settings, permissions: expected });
+			expect(JSON.parse(fs.readFileSync(target, "utf8"))).toEqual({ ...settings, permissions: expected });
+			expect(fs.readFileSync(source, "utf8")).toBe(content);
+			expect(fs.readdirSync(path.dirname(target))).toEqual(["config.json"]);
+			if (process.platform !== "win32") {
+				expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+				expect(fs.statSync(path.dirname(target)).mode & 0o777).toBe(0o700);
+			}
+		});
+
+		it.skipIf(process.platform === "win32").each(["symlink to the source", "symlink to another file", "regular file"])(
+			"does not write through a %s planted at a predictable temporary path", (planted) => {
+				const content = JSON.stringify({ permissions: "yolo", ...settings });
+				const { source, target } = migrationFrom(content);
+				const other = path.join(path.dirname(source), "other.txt");
+				fs.writeFileSync(other, "untouched");
+				fs.mkdirSync(path.dirname(target), { recursive: true });
+				const temporary = `${target}.${process.pid}.tmp`;
+				if (planted === "regular file") fs.writeFileSync(temporary, "planted", { mode: 0o644 });
+				else fs.symlinkSync(planted === "symlink to the source" ? source : other, temporary);
+				const plantedContent = fs.readFileSync(temporary, "utf8");
+
+				expect(loadConfig()).toMatchObject({ ...settings, permissions: "default" });
+				expect(fs.readFileSync(source, "utf8")).toBe(content);
+				expect(fs.readFileSync(other, "utf8")).toBe("untouched");
+				expect(fs.readFileSync(temporary, "utf8")).toBe(plantedContent);
+				const stat = fs.lstatSync(target);
+				expect(stat.isFile()).toBe(true);
+				expect(stat.mode & 0o777).toBe(0o600);
+				expect(JSON.parse(fs.readFileSync(target, "utf8"))).toEqual({ ...settings, permissions: "default" });
+				expect(fs.readdirSync(path.dirname(target)).sort()).toEqual(["config.json", path.basename(temporary)]);
+			},
+		);
+
+		describe("without hard-link support", () => {
+			const content = JSON.stringify({
+				permissions: "yolo", readonly: true, disabledTools: ["run_command"], nativeCliPath: "/usr/local/bin/agy",
+			});
+			const unsupported = () => Object.assign(new Error("link unsupported"), { code: "EOPNOTSUPP" });
+
+			it("still migrates the settings", () => {
+				const { source, target } = migrationFrom(content);
+				vi.spyOn(fs, "linkSync").mockImplementation(() => { throw unsupported(); });
+				expect(loadConfig()).toMatchObject({ ...JSON.parse(content), permissions: "default" });
+				expect(fs.readdirSync(path.dirname(target))).toEqual(["config.json"]);
+				if (process.platform !== "win32") expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+				expect(fs.readFileSync(source, "utf8")).toBe(content);
+			});
+
+			it("does not overwrite a target created concurrently", () => {
+				const { target } = migrationFrom(content);
+				const existing = JSON.stringify({ permissions: "auto_edit" });
+				const link = vi.spyOn(fs, "linkSync").mockImplementation(() => {
+					fs.writeFileSync(target, existing);
+					throw unsupported();
+				});
+				expect(loadConfig().permissions).toBe("auto_edit");
+				expect(link).toHaveBeenCalledOnce();
+				expect(fs.readFileSync(target, "utf8")).toBe(existing);
+				expect(fs.readdirSync(path.dirname(target))).toEqual(["config.json"]);
+			});
+		});
+
+		it.each(['{"permissions":"yolo"', '["yolo"]', "null"])("does not migrate a corrupt source: %s", (content) => {
+			const { source, target } = migrationFrom(content);
+			expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
+			expect(fs.existsSync(target)).toBe(false);
+			expect(fs.readFileSync(source, "utf8")).toBe(content);
+		});
+	});
+
 	it("does not overwrite an existing custom profile or copy saved sessions", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "profile-migration-"));
 		directories.push(root);
@@ -312,8 +410,12 @@ describe("permission configuration", () => {
 		fs.writeFileSync(target, existing);
 		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "manual", toolActivity: "compact", ...defaultToolSettings });
 		expect(fs.readFileSync(target, "utf8")).toBe(existing);
+		// An explicit opt-in on the active profile stays effective.
+		fs.writeFileSync(target, JSON.stringify({ permissions: "yolo" }));
+		expect(loadConfig().permissions).toBe("yolo");
+		// Deleting the profile's config must not inherit yolo from the default profile.
 		fs.unlinkSync(target);
-		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
+		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
 		expect(fs.existsSync(path.join(path.dirname(target), "sessions.json"))).toBe(false);
 		expect(fs.existsSync(path.join(source, "sessions.json"))).toBe(true);
 	});
