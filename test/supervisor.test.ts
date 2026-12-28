@@ -467,6 +467,123 @@ describe.skipIf(process.platform === "win32")("parent-death supervisor", () => {
 		expect(child.alive).toBe(false);
 	});
 
+	it("kills the detached agent when supervisor stdout closes early (EPIPE)", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-acp-epipe-"));
+		const pidFile = path.join(directory, "agent.pid");
+		const agentScript = `
+			import fs from "node:fs";
+			process.stdout.on("error", () => {});
+			process.stdin.resume();
+			fs.writeFileSync(process.env.PID_FILE, String(process.pid));
+			const chunk = "x".repeat(64 * 1024);
+			setInterval(() => process.stdout.write(chunk), 1);
+		`;
+		const supervisor = spawn(
+			process.execPath,
+			[
+				resolveSupervisorEntry(),
+				"--command",
+				process.execPath,
+				"--input-type=module",
+				"-e",
+				agentScript,
+			],
+			{
+				stdio: ["pipe", "pipe", "pipe"],
+				env: { ...process.env, PID_FILE: pidFile },
+			},
+		);
+		if (!supervisor.pid) throw new Error("supervisor did not start");
+		cleanupPids.add(supervisor.pid);
+		try {
+			await new Promise<void>((resolve, reject) => {
+				const timer = setTimeout(() => reject(new Error("agent did not start writing")), 4_000);
+				supervisor.stdout.once("data", () => {
+					clearTimeout(timer);
+					resolve();
+				});
+			});
+			const agentPid = Number(await waitForFileContent(pidFile, 4_000));
+			cleanupPids.add(agentPid);
+			// Close the supervisor stdout reader early; the next forwarded write
+			// raises EPIPE inside the supervisor.
+			supervisor.stdout.destroy();
+			await new Promise<void>((resolve) => {
+				if (supervisor.exitCode !== null) return resolve();
+				supervisor.once("exit", () => resolve());
+				setTimeout(resolve, 4_000);
+			});
+			await waitUntilGone([agentPid], 2_000);
+			expect(isAlive(agentPid), `agent pid ${agentPid} should be killed after EPIPE`).toBe(false);
+			cleanupPids.delete(agentPid);
+		} finally {
+			cleanupPids.delete(supervisor.pid);
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	}, 10_000);
+
+	it("kills a grandchild that ignores SIGTERM after the direct agent exits", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-acp-grandchild-"));
+		const pidFile = path.join(directory, "pids.json");
+		const readyFile = path.join(directory, "grandchild-ready");
+		const agentScript = `
+			import { spawn } from "node:child_process";
+			import fs from "node:fs";
+			const grandchildScript = [
+				'import fs from "node:fs";',
+				'process.on("SIGTERM", () => {});',
+				'fs.writeFileSync(process.env.READY_FILE, "ready");',
+				'setInterval(() => {}, 1000);',
+			].join(" ");
+			const grandchild = spawn(process.execPath, [
+				"--input-type=module",
+				"-e",
+				grandchildScript,
+			], { stdio: "ignore", detached: false });
+			fs.writeFileSync(process.env.PID_FILE, JSON.stringify({ agent: process.pid, grandchild: grandchild.pid }));
+			setInterval(() => {}, 1000);
+		`;
+		const supervisor = spawn(
+			process.execPath,
+			[
+				resolveSupervisorEntry(),
+				"--command",
+				process.execPath,
+				"--input-type=module",
+				"-e",
+				agentScript,
+			],
+			{
+				stdio: ["pipe", "ignore", "pipe"],
+				env: { ...process.env, PID_FILE: pidFile, READY_FILE: readyFile },
+			},
+		);
+		if (!supervisor.pid) throw new Error("supervisor did not start");
+		cleanupPids.add(supervisor.pid);
+		try {
+			await waitForFileContent(readyFile, 4_000);
+			const pids = JSON.parse(await waitForFileContent(pidFile, 4_000)) as {
+				agent: number;
+				grandchild: number;
+			};
+			cleanupPids.add(pids.agent);
+			cleanupPids.add(pids.grandchild);
+			supervisor.stdin.end();
+			await new Promise<void>((resolve) => {
+				if (supervisor.exitCode !== null) return resolve();
+				supervisor.once("exit", () => resolve());
+				setTimeout(resolve, 4_000);
+			});
+			await waitUntilGone([pids.agent, pids.grandchild], 1_000);
+			expect(isAlive(pids.grandchild), `grandchild pid ${pids.grandchild} should be killed`).toBe(false);
+			cleanupPids.delete(pids.agent);
+			cleanupPids.delete(pids.grandchild);
+		} finally {
+			cleanupPids.delete(supervisor.pid);
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	}, 10_000);
+
 	it("kills the Gemini process group after an abrupt parent death", async () => {
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-acp-watchdog-"));
 		const pidFile = path.join(directory, "pids.json");
@@ -499,6 +616,18 @@ describe.skipIf(process.platform === "win32")("parent-death supervisor", () => {
 async function waitUntilGone(pids: number[], timeoutMs: number): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (pids.some(isAlive) && Date.now() < deadline) await delay(50);
+}
+
+async function waitForFileContent(file: string, timeoutMs: number): Promise<string> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		try {
+			return await fs.readFile(file, "utf8");
+		} catch {
+			await delay(25);
+		}
+	}
+	throw new Error(`timed out waiting for ${file}`);
 }
 
 function isAlive(pid: number): boolean {

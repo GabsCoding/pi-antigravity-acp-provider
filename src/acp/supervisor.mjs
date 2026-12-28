@@ -30,6 +30,13 @@ const agent = spawn(agentCommand, agentArgs, {
 let shuttingDown = false;
 let hardKillTimer;
 
+const onPipeError = () => shutdown("pipe error", 1);
+process.stdout.on("error", onPipeError);
+process.stderr.on("error", onPipeError);
+agent.stdin.on("error", onPipeError);
+agent.stdout.on("error", onPipeError);
+agent.stderr.on("error", onPipeError);
+
 process.stdin.pipe(agent.stdin);
 agent.stdout.pipe(process.stdout);
 agent.stderr.pipe(process.stderr);
@@ -48,6 +55,10 @@ process.stdin.once("error", () => shutdown("ACP stdin failed", 1));
 process.once("SIGTERM", () => shutdown("SIGTERM", 0));
 process.once("SIGINT", () => shutdown("SIGINT", 0));
 process.once("SIGHUP", () => shutdown("SIGHUP", 0));
+process.once("exit", () => {
+	if (agent.exitCode === null && agent.signalCode === null) signalAgent("SIGKILL");
+	if (shuttingDown && agentGroupAlive()) signalAgent("SIGKILL");
+});
 
 agent.once("error", (error) => {
 	process.stderr.write(`Antigravity ACP supervisor: ${error.message}\n`);
@@ -55,11 +66,17 @@ agent.once("error", (error) => {
 });
 agent.once("exit", (code, signal) => {
 	clearInterval(parentWatch);
-	if (hardKillTimer) clearTimeout(hardKillTimer);
 	process.stdin.unpipe(agent.stdin);
 	process.stdin.destroy();
 	if (!shuttingDown && signal) process.stderr.write(`Antigravity ACP agent exited on ${signal}\n`);
 	const exitCode = code ?? (signal ? 1 : 0);
+	if (shuttingDown && agentGroupAlive()) {
+		// The direct agent exited, but grandchildren in its detached process
+		// group may still be alive (for example after ignoring SIGTERM). Keep
+		// the hard-kill timer armed so shutdown escalates to SIGKILL.
+		return;
+	}
+	if (hardKillTimer) clearTimeout(hardKillTimer);
 	// End forwarded stdout so the parent SDK closes immediately, then exit even
 	// though the original parent may still hold its pipe descriptors open.
 	process.stdout.end(() => process.exit(exitCode));
@@ -83,6 +100,16 @@ function shutdown(_reason, exitCode) {
 	}, 750);
 	// This timer must remain referenced: the watchdog owns killing the detached
 	// agent process group before it is allowed to exit.
+}
+
+function agentGroupAlive() {
+	if (process.platform === "win32" || !agent.pid) return false;
+	try {
+		process.kill(-agent.pid, 0);
+		return true;
+	} catch (error) {
+		return error?.code !== "ESRCH";
+	}
 }
 
 function signalAgent(signal) {
