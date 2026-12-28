@@ -95,10 +95,11 @@ function isMissingFileError(error: unknown): boolean {
 
 /**
  * Policy for a config file that exists but cannot be read or parsed. It is deliberately stricter
- * than the missing-file defaults in `loadConfig` (`permissions: "yolo"`, no `readonly` or
- * `orchestratorMode`): a missing file means the user set no policy, while a corrupt one may have
- * held restrictions we can no longer see. Do not align these values with the README's missing-file
- * defaults; that would let a damaged file silently grant full permissions.
+ * than the missing-file defaults in `loadConfig` (no `readonly` or `orchestratorMode`): a missing
+ * file means the user set no policy, while a corrupt one may have held restrictions we can no longer
+ * see. Both use `permissions: "default"`; `"yolo"` always requires explicit user consent. Do not
+ * align the other values with the missing-file defaults; that would let a damaged file silently
+ * drop those restrictions.
  */
 function failClosedConfig(): AntigravityAcpConfig {
 	return {
@@ -123,9 +124,9 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 		throw new Error(`Invalid contextWindow in ${file}: expected an integer from ${MAX_OUTPUT_TOKENS + 1} to ${MAX_CONTEXT_WINDOW}.`);
 	}
 	return {
-		// Only a missing key means "yolo"; an invalid explicit value must not escalate.
-		permissions: parsed.permissions === undefined ? "yolo"
-			: isPermissionMode(parsed.permissions) ? parsed.permissions : "default",
+		// "default" is the initial default; "yolo" requires explicit user consent, so a missing or
+		// invalid value never escalates.
+		permissions: isPermissionMode(parsed.permissions) ? parsed.permissions : "default",
 		runtimeUpdates: isRuntimeUpdateMode(parsed.runtimeUpdates) ? parsed.runtimeUpdates : "automatic",
 		toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
 		...(contextWindow === undefined ? {} : { contextWindow }),
@@ -165,9 +166,47 @@ export function saveOrchestratorMode(mode: OrchestratorMode, file = resolveConfi
 	writeConfig({ ...loadConfig(file), orchestratorMode: mode }, file);
 }
 
-export function resolveNativeCliPath(file = resolveConfigPath()): string | undefined {
-	if (process.env.AGY_ACP_CLI !== undefined) return process.env.AGY_ACP_CLI;
-	return loadConfig(file).nativeCliPath;
+/**
+ * Path of the official `agy` CLI to run, or undefined for the standalone runtime. An explicit
+ * `AGY_ACP_CLI` or `nativeCliPath` is returned unchecked so an invalid one fails instead of silently
+ * selecting another runtime; an empty `AGY_ACP_CLI` forces the standalone runtime.
+ */
+export function resolveNativeCliPath(
+	file = resolveConfigPath(),
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	if (env.AGY_ACP_CLI !== undefined) return env.AGY_ACP_CLI;
+	const configured = loadConfig(file).nativeCliPath;
+	if (configured !== undefined) return configured;
+	// An explicit standalone binary must not be shadowed by an `agy` that happens to be on PATH.
+	if (env.AGY_ACP_BIN?.trim()) return undefined;
+	return findAgyOnPath(env.PATH, platform);
+}
+
+function findAgyOnPath(searchPath: string | undefined, platform: NodeJS.Platform): string | undefined {
+	const windows = platform === "win32";
+	const paths = windows ? path.win32 : path.posix;
+	// The CLI is spawned without a shell, which cannot run .cmd or .bat shims.
+	const names = windows ? ["agy.exe", "agy.com"] : ["agy"];
+	for (const directory of (searchPath ?? "").split(paths.delimiter)) {
+		// Empty and relative entries would resolve against the workspace and could run its files.
+		if (!paths.isAbsolute(directory)) continue;
+		// path.join would collapse `..` lexically, which differs from the filesystem after a symlink.
+		const hasTrailingSeparator = directory.endsWith("/") || (windows && directory.endsWith("\\"));
+		const prefix = hasTrailingSeparator ? directory : `${directory}${paths.sep}`;
+		for (const name of names) {
+			const candidate = `${prefix}${name}`;
+			try {
+				if (!fs.statSync(candidate).isFile()) continue;
+				if (!windows) fs.accessSync(candidate, fs.constants.X_OK);
+				return candidate;
+			} catch {
+				// Missing or not executable; keep searching.
+			}
+		}
+	}
+	return undefined;
 }
 
 function assertExistingConfigWritable(file: string): void {
@@ -227,6 +266,13 @@ export function isToolActivityMode(value: unknown): value is ToolActivityMode {
 export function isOrchestratorMode(value: unknown): value is OrchestratorMode {
 	return value === "default" || value === "auto" || value === "organic" || value === "full-delegation";
 }
+
+/** Selector labels; the first word of each is its `permissionModeLabel`. */
+export const PERMISSION_MODE_CHOICES = [
+	"default — ask before sensitive operations (default)",
+	"auto-edit — allow edits automatically; commands may ask",
+	"yolo — allow commands and edits automatically (explicit opt-in)",
+];
 
 export function permissionModeLabel(mode: PermissionMode): string {
 	if (mode === "auto_edit") return "auto-edit";

@@ -32,6 +32,7 @@ import {
 	isRuntimeUpdateMode,
 	isToolActivityMode,
 	loadConfig,
+	PERMISSION_MODE_CHOICES,
 	permissionModeLabel,
 	saveOrchestratorMode,
 	savePermissionMode,
@@ -351,12 +352,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			if (command === "permissions" || command.startsWith("permissions ")) {
 				let requested = command.slice("permissions".length).trim().replaceAll("-", "_");
 				if (!requested) {
-					const choices = [
-						"yolo — allow commands and edits automatically (default)",
-						"auto-edit — allow edits automatically; commands may ask",
-						"default — ask before sensitive operations",
-					];
-					const selected = await ctx.ui.select("Antigravity permission mode", choices);
+					const selected = await ctx.ui.select("Antigravity permission mode", PERMISSION_MODE_CHOICES);
 					if (!selected) return;
 					requested = selected.split(" ", 1)[0]!.replaceAll("-", "_");
 				}

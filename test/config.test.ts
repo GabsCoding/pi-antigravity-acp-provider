@@ -73,7 +73,7 @@ describe("fail-closed configuration", () => {
 		const directory = path.dirname(configFile());
 		const file = path.join(directory, "missing", "config.json");
 		expect(loadConfig(file)).toEqual({
-			permissions: "yolo",
+			permissions: "default",
 			runtimeUpdates: "automatic",
 			toolActivity: "compact",
 			nativeWorkflows: false,
@@ -120,15 +120,17 @@ describe("fail-closed configuration", () => {
 });
 
 describe("permission configuration", () => {
-	it("defaults to yolo and persists an explicit safer mode", () => {
+	it("defaults to default and persists explicit modes, including the yolo opt-in", () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-config-"));
 		directories.push(directory);
 		const file = path.join(directory, "nested", "config.json");
-		expect(loadConfig(file)).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
+		expect(loadConfig(file)).toEqual({ permissions: "default", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
 		saveRuntimeUpdateMode("notify", file);
 		savePermissionMode("auto_edit", file);
 		saveToolActivityMode("off", file);
 		expect(loadConfig(file)).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "off", ...defaultToolSettings });
+		savePermissionMode("yolo", file);
+		expect(loadConfig(file).permissions).toBe("yolo");
 	});
 
 	it.each(["auto-edit", "", 123])("fails closed to default for the invalid explicit value %j", (permissions) => {
@@ -139,12 +141,12 @@ describe("permission configuration", () => {
 		expect(loadConfig(file).permissions).toBe("default");
 	});
 
-	it("keeps yolo when an existing config omits permissions", () => {
+	it("uses default when an existing config omits permissions", () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-omitted-permissions-"));
 		directories.push(directory);
 		const file = path.join(directory, "config.json");
 		fs.writeFileSync(file, JSON.stringify({ toolActivity: "off" }));
-		expect(loadConfig(file).permissions).toBe("yolo");
+		expect(loadConfig(file).permissions).toBe("default");
 	});
 
 	it("requires an explicit native workflow opt-in and preserves it when saving other settings", () => {
@@ -226,9 +228,9 @@ describe("permission configuration", () => {
 		expect(resolveConfigRoot()).toBe(path.join(customAgentDir, "antigravity-acp-provider"));
 		expect(resolveConfigPath()).toBe(path.join(customAgentDir, "antigravity-acp-provider", "config.json"));
 
-		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
-		savePermissionMode("default");
 		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
+		savePermissionMode("yolo");
+		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
 
 		const configFile = path.join(customAgentDir, "antigravity-acp-provider", "config.json");
 		expect(fs.existsSync(configFile)).toBe(true);

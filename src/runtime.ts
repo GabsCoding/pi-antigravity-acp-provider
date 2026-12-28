@@ -195,7 +195,8 @@ export interface RuntimeSnapshot {
 export type AntigravityConnectionFactory = (options: AntigravityConnectionOptions) => AntigravityAcpConnection;
 
 export class AntigravityRuntime {
-	private readonly nativeCliPath = resolveNativeCliPath();
+	// An empty AGY_ACP_CLI explicitly selects the standalone runtime.
+	private readonly nativeCliPath = resolveNativeCliPath() || undefined;
 	private readonly humans = new Map<string, { timestamp: number; contentHash: string }[]>();
 	private readonly bindings = new Map<string, Promise<Binding>>();
 	private readonly questions = new Map<string, QuestionForm>();
@@ -233,7 +234,7 @@ export class AntigravityRuntime {
 
 	constructor(
 		connectionFactory?: AntigravityConnectionFactory,
-		permissionMode: PermissionMode = "yolo",
+		permissionMode: PermissionMode = "default",
 		sessionStore?: AcpSessionStore,
 		options?: AntigravityRuntimeOptions,
 	) {

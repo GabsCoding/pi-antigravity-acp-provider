@@ -3,7 +3,7 @@ import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { NATIVE_AUTH_GUIDANCE, NATIVE_PROVIDER_ID } from "./acp/native-cli.js";
 import { ensureAntigravityAcpReady, inspectRuntimeSetup } from "./acp/setup.js";
-import { permissionModeLabel, savePermissionMode, type PermissionMode } from "./config.js";
+import { PERMISSION_MODE_CHOICES, permissionModeLabel, savePermissionMode, type PermissionMode } from "./config.js";
 import { PROVIDER_ID } from "./models.js";
 import type { AntigravityRuntime } from "./runtime.js";
 
@@ -36,11 +36,7 @@ export async function runSetupWizard(
 		return;
 	}
 
-	const selectedMode = await ui.select("Default Antigravity permission mode", [
-		"yolo — run commands and edits without confirmation",
-		"auto-edit — allow edits; ask for commands",
-		"default — ask before sensitive operations",
-	]);
+	const selectedMode = await ui.select("Default Antigravity permission mode", PERMISSION_MODE_CHOICES);
 	if (selectedMode) {
 		const mode = selectedMode.startsWith("auto-edit")
 			? "auto_edit"

@@ -2284,7 +2284,7 @@ describe("standalone full-delegation isolation", () => {
 		vi.stubEnv("PI_CODING_AGENT_DIR", path.join(root, "pi"));
 		vi.stubEnv("GENTLE_PI_CONFIG_HOME", path.join(root, "gentle-ai"));
 		vi.stubEnv("GENTLE_SHELL_CONFIG_HOME", path.join(root, "gentle-shell"));
-		vi.stubEnv("AGY_ACP_CLI", undefined);
+		vi.stubEnv("AGY_ACP_CLI", "");
 		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
 		vi.stubEnv("GENTLE_PI_ORCHESTRATOR_MODE", undefined);
 		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
@@ -2665,7 +2665,7 @@ describe("deferred follow-up limits", () => {
 		roots.push(configRoot);
 		vi.stubEnv("PI_CODING_AGENT_DIR", configRoot);
 		vi.stubEnv("HOME", configRoot);
-		vi.stubEnv("AGY_ACP_CLI", undefined);
+		vi.stubEnv("AGY_ACP_CLI", "");
 		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
 		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
 	});

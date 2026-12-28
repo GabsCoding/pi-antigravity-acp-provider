@@ -220,10 +220,10 @@ describe("AntigravityRuntime", () => {
 			});
 			const snapshot = await runtime.snapshot();
 			expect(snapshot.bindings).toBe(1);
-			expect(snapshot.permissionMode).toBe("yolo");
+			expect(snapshot.permissionMode).toBe("default");
 			expect(snapshot.processes[0]).toMatchObject({ modelId: "gemini-test", alive: true });
-			await runtime.setPermissionMode("default");
-			expect((await runtime.snapshot()).permissionMode).toBe("default");
+			await runtime.setPermissionMode("yolo");
+			expect((await runtime.snapshot()).permissionMode).toBe("yolo");
 			if (done?.type !== "done") throw new Error("missing first turn");
 			const switchedModel = { ...model, id: "auto", name: "Auto" };
 			const second = runtime.stream(

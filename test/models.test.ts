@@ -103,7 +103,7 @@ describe("projectModels", () => {
 	});
 
 	it("keeps the standalone fallback and persisted offline restore separate from the native 1.6.3 catalog", async () => {
-		vi.stubEnv("AGY_ACP_CLI", undefined);
+		vi.stubEnv("AGY_ACP_CLI", "");
 		const runtime = new AntigravityRuntime(() => { throw new Error("offline test must not spawn ACP"); });
 		try {
 			const { provider } = createAntigravityProvider(runtime, {});

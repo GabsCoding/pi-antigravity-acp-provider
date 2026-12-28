@@ -106,8 +106,10 @@ describe("extension entry point", () => {
 		expect(pi.tools.get(QUESTION_TOOL_NAME)).toMatchObject({ defaultActive: false, exposure: "model-only" });
 		pi.api.setActiveTools(["bash"]);
 		await pi.emit("model_select", { model }, ctx);
-		expect(pi.api.getActiveTools()).toEqual(["bash", QUESTION_TOOL_NAME]);
+		expect(pi.api.getActiveTools()).toEqual(["bash", PERMISSION_TOOL_NAME, QUESTION_TOOL_NAME]);
 		ctx.model = model;
+		await pi.commands.get("antigravity-acp")!.handler("permissions yolo", ctx as never);
+		expect(pi.api.getActiveTools()).toEqual(["bash", QUESTION_TOOL_NAME]);
 		await pi.commands.get("antigravity-acp")!.handler("permissions auto-edit", ctx as never);
 		expect(pi.api.getActiveTools()).toEqual(["bash", QUESTION_TOOL_NAME, PERMISSION_TOOL_NAME]);
 		await pi.emit("model_select", { model: otherModel }, ctx);
@@ -452,7 +454,8 @@ describe("extension entry point", () => {
 	});
 
 	it("cancels unexpected ACP permission requests in yolo without emitting a Pi tool call", async () => {
-		const { pi } = await load("yolo");
+		const { pi, ctx } = await load("yolo");
+		await pi.commands.get("antigravity-acp")!.handler("permissions yolo", ctx as never);
 		const reply = await stream([user("request permission")], "yolo", pi.providers[0]);
 		expect(reply.stopReason).toBe("stop");
 		expect(reply.content).toEqual([{ type: "text", text: "Decision: cancelled" }]);
@@ -585,6 +588,42 @@ describe("extension entry point", () => {
 		await command.handler("permissions auto-edit", ctx as never);
 		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual(["Antigravity permission mode: auto-edit.", "info"]);
 		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "off", nativeWorkflows: false, disabledTools: [] });
+	});
+
+	const permissionChoices = [
+		"default — ask before sensitive operations (default)",
+		"auto-edit — allow edits automatically; commands may ask",
+		"yolo — allow commands and edits automatically (explicit opt-in)",
+	];
+
+	it("lists default first in the permission selector and warns on the explicit yolo opt-in", async () => {
+		const { pi, ctx } = await load("permission-choices");
+		const { loadConfig } = await import("../src/config.js");
+		const command = pi.commands.get("antigravity-acp")!;
+		for (const [index, mode] of ["default", "auto_edit", "yolo"].entries()) {
+			ctx.ui.select.mockImplementationOnce(async (_title: string, labels: string[]) => labels[index]);
+			await command.handler("permissions", ctx as never);
+			expect(ctx.ui.select).toHaveBeenLastCalledWith("Antigravity permission mode", permissionChoices);
+			expect(loadConfig().permissions).toBe(mode);
+		}
+		await command.handler("permissions default", ctx as never);
+		await command.handler("permissions yolo", ctx as never);
+		expect(loadConfig().permissions).toBe("yolo");
+		expect(ctx.ui.notify).toHaveBeenLastCalledWith(
+			"Antigravity permission mode: yolo. Commands and edits may run without confirmation.",
+			"warning",
+		);
+	});
+
+	it("lists default first in the standalone setup wizard", async () => {
+		vi.stubEnv("AGY_ACP_BIN", process.execPath);
+		const { pi, ctx } = await load("wizard-choices");
+		const { loadConfig } = await import("../src/config.js");
+		ctx.ui.select.mockImplementationOnce(async (_title: string, labels: string[]) => labels[1]);
+		await pi.commands.get("antigravity-acp")!.handler("setup", ctx as never);
+		expect(ctx.ui.select).toHaveBeenCalledWith("Default Antigravity permission mode", permissionChoices);
+		expect(loadConfig().permissions).toBe("auto_edit");
+		expect(ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("Permission mode: auto-edit."), "info");
 	});
 
 	it("configures and reports orchestrator mode via command arguments", async () => {

@@ -17,7 +17,7 @@ const model = FALLBACK_MODELS[0]!;
 
 describe("provider catalog context window", () => {
 	it.each([
-		["antigravity-acp", undefined],
+		["antigravity-acp", ""],
 		["antigravity-acp-cli", process.execPath],
 	])("publishes the profile override for %s", async (id, nativeCli) => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-window-profile-"));

@@ -41,7 +41,7 @@ export function resolveNativeAgy(pathSetting: string, mode: PermissionMode = "de
 	} catch {
 		throw new AntigravityAcpError(
 			"spawn",
-			"AGY_ACP_CLI must be the absolute path to an executable agy CLI. Unset it to use the standalone ACP server.",
+			"AGY_ACP_CLI must be the absolute path to an executable agy CLI. Set AGY_ACP_CLI to an empty string to use the standalone ACP server.",
 		);
 	}
 	const args = ["acp"];
