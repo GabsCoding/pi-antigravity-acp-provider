@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import nodeFs, { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -272,12 +272,14 @@ export async function tailTaskLog(id: number, lines = 40, maxBytes = 2048): Prom
 	if (!isPathInside(realDir, realStateRoot) || !isPathInside(realFile, realStateRoot) || !isPathInside(realFile, realDir)) {
 		return undefined;
 	}
-	let fd: number | undefined;
+	let handle: fs.FileHandle | undefined;
 	let text: string;
 	try {
-		const noFollow = nodeFs.constants.O_NOFOLLOW ?? 0;
-		fd = nodeFs.openSync(realFile, nodeFs.constants.O_RDONLY | noFollow);
-		const stat = nodeFs.fstatSync(fd);
+		// Windows lacks both flags. O_NONBLOCK keeps a FIFO swapped in after validation from
+		// blocking the open until a writer appears; it has no effect on regular files.
+		const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+		handle = await fs.open(realFile, flags);
+		const stat = await handle.stat();
 		if (!stat.isFile()) return undefined;
 		// Re-check containment and inode after opening so a swapped path cannot redirect the read.
 		const canonical = await realpathOrUndefined(realFile);
@@ -296,7 +298,7 @@ export async function tailTaskLog(id: number, lines = 40, maxBytes = 2048): Prom
 		const slice = Buffer.alloc(length);
 		let read = 0;
 		while (read < length) {
-			const bytesRead = nodeFs.readSync(fd, slice, read, length - read, start + read);
+			const { bytesRead } = await handle.read(slice, read, length - read, start + read);
 			if (bytesRead <= 0) break;
 			read += bytesRead;
 		}
@@ -304,12 +306,10 @@ export async function tailTaskLog(id: number, lines = 40, maxBytes = 2048): Prom
 	} catch {
 		return undefined;
 	} finally {
-		if (fd !== undefined) {
-			try {
-				nodeFs.closeSync(fd);
-			} catch {
-				// Best effort: the read result is already settled.
-			}
+		try {
+			await handle?.close();
+		} catch {
+			// Best effort: the read result is already settled.
 		}
 	}
 	const trimmed = text.split("\n");

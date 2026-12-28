@@ -53,6 +53,8 @@ afterEach(async () => {
 	fs.rmSync(root, { recursive: true, force: true });
 });
 
+// POSIX only: ask.ts spawns agy with `shell: false`, and Windows can run neither a shebang script
+// nor a .cmd wrapper that way. Tests using this fixture are skipped on win32.
 function writeFakeAgy(script: string): string {
 	const file = path.join(root, `fake-agy-${Math.random().toString(36).slice(2)}.mjs`);
 	fs.writeFileSync(file, `#!/usr/bin/env node\n${script}\n`, { mode: 0o755 });
@@ -286,7 +288,7 @@ describe("extension entry point", () => {
 		expect(connections).toHaveLength(0);
 	});
 
-	it("restores background runs after session_shutdown followed by session_start", async () => {
+	it.skipIf(process.platform === "win32")("restores background runs after session_shutdown followed by session_start", async () => {
 		vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", writeFakeAgy("setInterval(() => {}, 1000);"));
 		const { pi, ctx } = await load("restart-session");
 		await pi.emit("session_shutdown", { reason: "new" }, ctx);
@@ -303,7 +305,7 @@ describe("extension entry point", () => {
 		await pi.commands.get("antigravity-acp")!.handler("stop", ctx as never);
 	});
 
-	it("does not mark a sibling session's live background run as interrupted on session_start", async () => {
+	it.skipIf(process.platform === "win32")("does not mark a sibling session's live background run as interrupted on session_start", async () => {
 		vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", writeFakeAgy("setInterval(() => {}, 1000);"));
 		vi.resetModules();
 		const { registerAntigravityAcp } = await import("../extensions/index.js");
@@ -342,7 +344,7 @@ describe("extension entry point", () => {
 		await parent.pi.commands.get("antigravity-acp")!.handler("stop", parent.ctx as never);
 	});
 
-	it("does not mark a live sibling run interrupted across fresh module graphs in the same process", async () => {
+	it.skipIf(process.platform === "win32")("does not mark a live sibling run interrupted across fresh module graphs in the same process", async () => {
 		vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", writeFakeAgy("setInterval(() => {}, 1000);"));
 		const parent = await load("parent");
 		const result = await parent.pi.tools.get(ASK_TOOL)!.execute(
@@ -364,7 +366,7 @@ describe("extension entry point", () => {
 		await parent.pi.commands.get("antigravity-acp")!.handler("stop", parent.ctx as never);
 	});
 
-	it("keeps a sibling session's background runs alive when another session shuts down", async () => {
+	it.skipIf(process.platform === "win32")("keeps a sibling session's background runs alive when another session shuts down", async () => {
 		vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", writeFakeAgy("setInterval(() => {}, 1000);"));
 		vi.resetModules();
 		const { registerAntigravityAcp } = await import("../extensions/index.js");

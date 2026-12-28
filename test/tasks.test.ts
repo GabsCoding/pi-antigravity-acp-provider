@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { promises as fsPromises } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { formatBackgroundResult, MAX_DELIVERY_CHARS } from "../src/tasks/deliver.js";
 import { ASK_TOOL_NAME, buildConversationDigest, registerAskTool, writeTranscriptFile } from "../src/tasks/ask.js";
 import {
+	currentBootId,
 	forgetRun,
 	listRunRecords,
 	markInterruptedRuns,
@@ -24,7 +25,7 @@ import {
 	resolveConversationDir,
 	tailTaskLog,
 } from "../src/tasks/paths.js";
-import { BackgroundRegistry, MAX_CONCURRENT } from "../src/tasks/registry.js";
+import { BackgroundRegistry, MAX_CONCURRENT, withBackgroundRegistry } from "../src/tasks/registry.js";
 import {
 	createFakeContext,
 	createFakeExtensionApi,
@@ -152,6 +153,20 @@ describe("BackgroundRegistry", () => {
 		expect(a.killed()).toBe(1);
 		expect(b.killed()).toBe(0);
 		expect(registry.stop("bg_missing")).toBe(false);
+	});
+
+	it("rejects asynchronous callbacks when binding a session registry", () => {
+		const registry = new BackgroundRegistry();
+		expect(withBackgroundRegistry(registry, () => "sync")).toBe("sync");
+		// @ts-expect-error The callback must be synchronous.
+		expect(() => withBackgroundRegistry(registry, async () => "async")).toThrow(/synchronous/);
+		const maybeAsync = (): string | Promise<string> => Promise.resolve("async");
+		// @ts-expect-error A callback that may return a promise is rejected too.
+		expect(() => withBackgroundRegistry(registry, maybeAsync)).toThrow(/synchronous/);
+		const thenable = () => ({ then(resolve: (value: string) => void) { resolve("ok"); } });
+		// @ts-expect-error A structural thenable is rejected even when it is not a PromiseLike.
+		expect(() => withBackgroundRegistry(registry, thenable)).toThrow(/synchronous/);
+		expect(withBackgroundRegistry(registry, () => ({ then: 123 }))).toEqual({ then: 123 });
 	});
 });
 
@@ -350,6 +365,43 @@ describe("paths", () => {
 		} finally {
 			spy.mockRestore();
 			await rm(outside, { recursive: true, force: true });
+		}
+	});
+
+	it.skipIf(process.platform === "win32")("promptly rejects a task log swapped to a FIFO after validation", async () => {
+		const tasks = path.join(root, "brain", "conv-fifo", ".system_generated", "tasks");
+		await mkdir(tasks, { recursive: true });
+		const logFile = path.join(tasks, "task-6.log");
+		await writeFile(logFile, "inside\n");
+		const originalRealpath = fsPromises.realpath;
+		let calls = 0;
+		let swappedAt = 0;
+		let writer: ChildProcess | undefined;
+		const spy = vi.spyOn(fsPromises, "realpath").mockImplementation(async (target) => {
+			const result = await originalRealpath(target);
+			if (String(target) === logFile) {
+				calls += 1;
+				if (calls === 2) {
+					await rm(logFile, { force: true });
+					expect(spawnSync("mkfifo", [logFile]).status).toBe(0);
+					// A late writer unblocks a regressed blocking open, so it fails instead of hanging Vitest.
+					writer = spawn(
+						process.execPath,
+						["-e", "setTimeout(() => require('node:fs').openSync(process.argv[1], 'w'), 3000)", logFile],
+						{ stdio: "ignore" },
+					);
+					swappedAt = Date.now();
+				}
+			}
+			return result;
+		});
+		try {
+			expect(await tailTaskLog(6)).toBeUndefined();
+			expect(swappedAt).toBeGreaterThan(0);
+			expect(Date.now() - swappedAt).toBeLessThan(2_000);
+		} finally {
+			spy.mockRestore();
+			writer?.kill("SIGKILL");
 		}
 	});
 
@@ -623,6 +675,67 @@ describe("ask tool headless hardening", () => {
 		}
 	});
 
+	it("keeps the exit hook for surviving descendants until escalation fires", async () => {
+		const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+		spawnMock.active = true;
+		const child = fakeSpawnedChild(54_322);
+		spawnMock.factory = () => child;
+		const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+		const baseline = process.listeners("exit");
+		const addedHooks = () => process.listeners("exit").filter((listener) => !baseline.includes(listener));
+		vi.useFakeTimers();
+		try {
+			const { tool, ctx } = askFixture();
+			const controller = new AbortController();
+			const pending = tool.execute("call", { prompt: "x" }, controller.signal, () => {}, ctx as never);
+			controller.abort();
+			child.emit("close", 1);
+			await pending;
+			const hooks = addedHooks();
+			expect(hooks).toHaveLength(1);
+			killSpy.mockClear();
+			// Call only our hook: emitting "exit" would also run Vitest's own listeners.
+			hooks[0]!.call(process, 0);
+			expect(killSpy).toHaveBeenCalledWith(-54_322, "SIGKILL");
+			vi.advanceTimersByTime(5_000);
+			expect(addedHooks()).toEqual([]);
+		} finally {
+			for (const listener of addedHooks()) process.removeListener("exit", listener);
+			vi.useRealTimers();
+			killSpy.mockRestore();
+			resetSpawnMock();
+			if (descriptor) Object.defineProperty(process, "platform", descriptor);
+		}
+	});
+
+	it("removes the exit hook on close when the signaled group is already gone", async () => {
+		const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+		spawnMock.active = true;
+		const child = fakeSpawnedChild(54_323);
+		spawnMock.factory = () => child;
+		const killSpy = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+			if (signal === 0) throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+			return true;
+		});
+		const baseline = process.listenerCount("exit");
+		try {
+			const { tool, ctx } = askFixture();
+			const controller = new AbortController();
+			const pending = tool.execute("call", { prompt: "x" }, controller.signal, () => {}, ctx as never);
+			controller.abort();
+			expect(process.listenerCount("exit")).toBe(baseline + 1);
+			child.emit("close", 1);
+			await pending;
+			expect(process.listenerCount("exit")).toBe(baseline);
+		} finally {
+			killSpy.mockRestore();
+			resetSpawnMock();
+			if (descriptor) Object.defineProperty(process, "platform", descriptor);
+		}
+	});
+
 	it("falls back to direct child kill when group signaling fails", async () => {
 		spawnMock.active = true;
 		const child = fakeSpawnedChild();
@@ -735,6 +848,39 @@ describe("background run ledger", () => {
 		const after = listRunRecords(ledger);
 		expect(after.find((record) => record.id === "bg_live_pid")?.status).toBe("running");
 		expect(after.find((record) => record.id === "bg_dead_pid")?.status).toBe("interrupted");
+	});
+
+	const liveRun = (id: string, startedAt: number, bootId?: string) => ({
+		id, prompt: id, pid: process.ppid, startedAt, bootId, status: "running",
+	});
+
+	it("keeps a live sibling run when the wall clock jumps forward", async () => {
+		const startedAt = Date.now();
+		await writeFile(ledger, JSON.stringify({ runs: [liveRun("bg_live", startedAt, "boot-a")] }));
+		// Started 30s after boot; one second later the clock is corrected forward by 60s.
+		const uptimeSpy = vi.spyOn(os, "uptime").mockReturnValue(31);
+		const nowSpy = vi.spyOn(Date, "now").mockReturnValue(startedAt + 61_000);
+		try {
+			expect(markInterruptedRuns(ledger, "boot-a")).toEqual([]);
+			expect(listRunRecords(ledger)[0]?.status).toBe("running");
+		} finally {
+			nowSpy.mockRestore();
+			uptimeSpy.mockRestore();
+		}
+	});
+
+	it("interrupts runs from another boot even when their pid was reused", async () => {
+		const runs = [liveRun("bg_other_boot", Date.now(), "boot-a"), liveRun("bg_legacy", 1)];
+		await writeFile(ledger, JSON.stringify({ runs }));
+		expect(markInterruptedRuns(ledger, "boot-b").map((record) => record.id)).toEqual(["bg_other_boot"]);
+		expect(listRunRecords(ledger).find((record) => record.id === "bg_legacy")?.status).toBe("running");
+	});
+
+	it("records the host boot id when a run starts", () => {
+		recordRunStart({ id: "bg_boot", prompt: "p" }, ledger);
+		const bootId = listRunRecords(ledger)[0]?.bootId;
+		expect(bootId).toBe(currentBootId());
+		if (process.platform === "linux" || process.platform === "darwin") expect(bootId).toBeTruthy();
 	});
 
 	it("tolerates a malformed ledger", async () => {

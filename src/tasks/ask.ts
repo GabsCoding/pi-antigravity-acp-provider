@@ -125,14 +125,16 @@ function processGroupAlive(pid: number): boolean {
 	}
 }
 
-function releaseHardKillTimerOnClose(child: ChildProcess): void {
+/** Returns true when nothing is left to kill; false while escalation stays armed for descendants. */
+function releaseHardKillTimerOnClose(child: ChildProcess): boolean {
 	const groupPid = signaledGroups.get(child);
 	if (groupPid !== undefined && process.platform !== "win32" && processGroupAlive(groupPid)) {
 		// The direct child exited, but descendants survive in the detached group; keep the timer.
-		return;
+		return false;
 	}
 	signaledGroups.delete(child);
 	clearHardKillTimer(child);
+	return true;
 }
 
 function killWindowsTree(child: ChildProcess, pid: number): void {
@@ -163,8 +165,11 @@ function killWindowsTree(child: ChildProcess, pid: number): void {
 	if (!spawned) fallback();
 }
 
-/** Stops the whole process tree, not just the direct child. */
-function killTree(child: ChildProcess): void {
+/**
+ * Stops the whole process tree, not just the direct child. `onGroupKilled` runs once the
+ * POSIX group escalation has fired; on Windows the child's close always ends cleanup.
+ */
+function killTree(child: ChildProcess, onGroupKilled: () => void): void {
 	const pid = child.pid;
 	if (pid === undefined) return;
 	if (process.platform === "win32") {
@@ -205,6 +210,7 @@ function killTree(child: ChildProcess): void {
 		} catch {
 			// already gone
 		}
+		onGroupKilled();
 	});
 }
 
@@ -379,23 +385,25 @@ function startAgy(input: StartInput): { child: ChildProcess; done: Promise<RunOu
 		}
 	};
 	process.once("exit", onProcessExit);
+	const removeExitHook = () => process.removeListener("exit", onProcessExit);
+	const kill = () => killTree(child, removeExitHook);
 	let detachAbort = () => {};
 	if (input.signal) {
 		const signal = input.signal;
-		const onAbort = () => killTree(child);
+		const onAbort = kill;
 		detachAbort = () => signal.removeEventListener("abort", onAbort);
 		if (signal.aborted) onAbort();
 		else signal.addEventListener("abort", onAbort, { once: true });
 	}
-	const removeExitHook = () => process.removeListener("exit", onProcessExit);
 	child.once("close", () => {
 		detachAbort();
-		releaseHardKillTimerOnClose(child);
-		removeExitHook();
+		// The escalation timer is unreferenced, so surviving descendants still need the exit hook.
+		if (releaseHardKillTimerOnClose(child)) removeExitHook();
 	});
 	child.once("error", () => {
 		detachAbort();
-		removeExitHook();
+		// Without a pid the spawn failed; a spawned child is still cleaned up by its close event.
+		if (child.pid === undefined) removeExitHook();
 	});
 	const done = new Promise<RunOutcome>((resolve) => {
 		let settled = false;
@@ -422,7 +430,7 @@ function startAgy(input: StartInput): { child: ChildProcess; done: Promise<RunOu
 			else finish("error", redactSecrets(body) || `agy exited with code ${code ?? "unknown"}`, conversationId);
 		});
 	});
-	return { child, done, handle: { kill: () => killTree(child) } };
+	return { child, done, handle: { kill } };
 }
 
 export function registerAskTool(pi: ExtensionAPI, registry: BackgroundRegistry = backgroundRuns): void {

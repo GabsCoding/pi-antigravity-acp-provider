@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -22,6 +23,8 @@ export interface RunRecord {
 	prompt: string;
 	model?: string | undefined;
 	pid?: number | undefined;
+	/** OS boot that owned `pid`; absent on legacy records and where unavailable. */
+	bootId?: string | undefined;
 	startedAt: number;
 	status: RunStatus;
 }
@@ -56,6 +59,7 @@ function isRecord(value: unknown): value is RunRecord {
 		typeof record.prompt === "string" &&
 		typeof record.startedAt === "number" &&
 		(record.pid === undefined || typeof record.pid === "number") &&
+		(record.bootId === undefined || typeof record.bootId === "string") &&
 		(record.status === "running" || record.status === "done" || record.status === "interrupted")
 	);
 }
@@ -92,6 +96,7 @@ export function recordRunStart(
 		prompt: record.prompt,
 		model: record.model,
 		pid: process.pid,
+		bootId: currentBootId(),
 		startedAt: Date.now(),
 		status: "running",
 	});
@@ -116,9 +121,35 @@ function processExists(pid: number): boolean {
 	}
 }
 
+function readBootId(): string | undefined {
+	try {
+		if (process.platform === "linux") {
+			return fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined;
+		}
+		if (process.platform === "darwin") {
+			return execFileSync("sysctl", ["-n", "kern.bootsessionuuid"], {
+				encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
+			}).trim() || undefined;
+		}
+	} catch {
+		// Without a boot id, ownership falls back to the pid check.
+	}
+	return undefined;
+}
+
+let cachedBootId: { value: string | undefined } | undefined;
+
+/** Stable identity of this OS boot, unaffected by wall-clock changes. */
+export function currentBootId(): string | undefined {
+	cachedBootId ??= { value: readBootId() };
+	return cachedBootId.value;
+}
+
 /** True when the run is active in this process or owned by another live process. */
-export function isRunOwnerAlive(record: Pick<RunRecord, "id" | "pid">): boolean {
+export function isRunOwnerAlive(record: Pick<RunRecord, "id" | "pid" | "bootId">, bootId = currentBootId()): boolean {
 	if (isActiveRun(record.id)) return true;
+	// A pid from another boot can only have been reused.
+	if (record.bootId && bootId && record.bootId !== bootId) return false;
 	if (typeof record.pid === "number" && record.pid !== process.pid && processExists(record.pid)) return true;
 	return false;
 }
@@ -128,12 +159,12 @@ export function isRunOwnerAlive(record: Pick<RunRecord, "id" | "pid">): boolean 
  * by a live sibling session or process are left untouched. Returns the records
  * that were interrupted, newest first, so the caller can report them.
  */
-export function markInterruptedRuns(file = resolveLedgerPath()): RunRecord[] {
+export function markInterruptedRuns(file = resolveLedgerPath(), bootId = currentBootId()): RunRecord[] {
 	const ledger = readLedger(file);
 	const interrupted: RunRecord[] = [];
 	for (const run of ledger.runs) {
 		if (run.status !== "running") continue;
-		if (isRunOwnerAlive(run)) continue;
+		if (isRunOwnerAlive(run, bootId)) continue;
 		run.status = "interrupted";
 		interrupted.push(run);
 	}

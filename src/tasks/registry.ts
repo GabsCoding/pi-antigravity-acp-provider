@@ -27,7 +27,8 @@ const ACTIVE_RUN_IDS_KEY = Symbol.for("pi-antigravity-acp-provider:active-backgr
 // SAFETY: globalThis is shared across module graphs in this process, and this provider-unique
 // Symbol.for key is only ever written with a Set<string>.
 const globalSlots = globalThis as unknown as Record<symbol, Set<string> | undefined>;
-const activeRunIds = (globalSlots[ACTIVE_RUN_IDS_KEY] ??= new Set<string>());
+const activeRunIds = globalSlots[ACTIVE_RUN_IDS_KEY] ?? new Set<string>();
+globalSlots[ACTIVE_RUN_IDS_KEY] = activeRunIds;
 
 export function isActiveRun(id: string): boolean {
 	return activeRunIds.has(id);
@@ -179,12 +180,22 @@ export const backgroundRuns: BackgroundRegistry = new Proxy(defaultRegistry, {
 	},
 });
 
-/** Runs a synchronous command against one session-scoped registry. */
-export function withBackgroundRegistry<T>(registry: BackgroundRegistry, run: () => T): T {
+/** `never` when `T` may have a callable `then`, which makes an async callback a compile error. */
+type SyncOnly<T> = [Extract<T, { readonly then: (...args: never[]) => unknown }>] extends [never] ? unknown : never;
+
+/**
+ * Runs a synchronous command against one session-scoped registry. The binding ends when
+ * `run` returns, so an async callback would resume against another session's registry.
+ */
+export function withBackgroundRegistry<T>(registry: BackgroundRegistry, run: (() => T) & SyncOnly<T>): T {
 	const previous = activeRegistry;
 	activeRegistry = registry;
 	try {
-		return run();
+		const result = run();
+		if (typeof (result as { then?: unknown } | null | undefined)?.then === "function") {
+			throw new TypeError("withBackgroundRegistry requires a synchronous callback");
+		}
+		return result;
 	} finally {
 		activeRegistry = previous;
 	}
