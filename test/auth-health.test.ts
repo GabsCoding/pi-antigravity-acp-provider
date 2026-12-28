@@ -1,17 +1,20 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	clearAntigravityCredentials,
 	inspectAntigravityAuth,
 	removeConversation,
 	resolveAntigravityAcpDirectory,
+	resolveAntigravityAcpLaunch,
 } from "../src/acp/antigravity.js";
 
 const roots: string[] = [];
 afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -89,6 +92,35 @@ describe("Antigravity auth health", () => {
 		fs.writeFileSync(path.join(directory, "acp_token.json"), '{"refresh_token":"secret"}');
 		expect(inspectAntigravityAuth(directory, { GEMINI_API_KEY: "child-key" }).status).toBe("api-key-env");
 		expect(inspectAntigravityAuth(directory, {}).status).toBe("oauth-refreshable");
+	});
+});
+
+describe("resolveAntigravityAcpLaunch", () => {
+	function makeExecutable(directory: string): string {
+		fs.mkdirSync(directory, { recursive: true });
+		const file = path.join(directory, "agy_acp_server.par");
+		fs.writeFileSync(file, "#!/bin/sh\n");
+		fs.chmodSync(file, 0o755);
+		return file;
+	}
+
+	it("ignores relative PATH entries when resolving the standalone server", () => {
+		const bin = root();
+		makeExecutable(bin);
+		const relative = path.relative(process.cwd(), bin);
+		vi.spyOn(os, "homedir").mockReturnValue(root());
+		vi.stubEnv("AGY_ACP_BIN", "");
+		vi.stubEnv("PATH", relative);
+		expect(() => resolveAntigravityAcpLaunch()).toThrow("Google Antigravity ACP server is not installed");
+	});
+
+	it("resolves the standalone server from an absolute PATH entry", () => {
+		const bin = path.join(root(), "bin");
+		const file = makeExecutable(bin);
+		vi.spyOn(os, "homedir").mockReturnValue(root());
+		vi.stubEnv("AGY_ACP_BIN", "");
+		vi.stubEnv("PATH", bin);
+		expect(resolveAntigravityAcpLaunch()).toEqual({ command: file, args: [], source: "path" });
 	});
 });
 

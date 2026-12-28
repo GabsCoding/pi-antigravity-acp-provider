@@ -92,8 +92,9 @@ export class AntigravityAcpConnection {
 		const disabled = new Set(disabledTools);
 		// Suppress the built-in workflow skill unless opted in; a user deny always wins.
 		if (!(options.nativeWorkflows ?? nativeWorkflows)) disabled.add("run_workflow");
+		const filteredEnabledTools = enabledTools?.filter((name) => !disabled.has(name));
 		this.sessionToolMetadata = { antigravity: {
-			...(enabledTools === undefined ? {} : { enabledTools: enabledTools.filter((name) => !disabled.has(name)) }),
+			...(filteredEnabledTools !== undefined ? { enabledTools: filteredEnabledTools } : {}),
 			disabledTools: [...disabled],
 		} };
 		this.operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
@@ -567,13 +568,14 @@ function classifyError(error: unknown): Error {
 		const detail = structuredErrorDetail(structured.data);
 		const baseMessage = redact(structured.message);
 		const message = detail ? `${baseMessage}: ${detail}` : baseMessage;
+		const cause = sanitizedCause(error, structured.code, structured.message);
 		if (structured.code === -32000) {
 			return new AntigravityAcpError("auth", `Antigravity authentication required: ${message}`, {
-				cause: error,
+				cause,
 			});
 		}
 		return new AntigravityAcpError("protocol", `Antigravity ACP error ${structured.code}: ${message}`, {
-			cause: error,
+			cause,
 		});
 	}
 	if (error instanceof Error) {
@@ -584,6 +586,13 @@ function classifyError(error: unknown): Error {
 		return sanitized;
 	}
 	return new Error(redact(String(error)));
+}
+
+function sanitizedCause(error: unknown, code: number, message: string): Error {
+	const cause: Error & { code?: number } = new Error(redact(message));
+	if (error instanceof Error && error.name) cause.name = error.name;
+	cause.code = code;
+	return cause;
 }
 
 function structuredErrorDetail(data: unknown): string | undefined {

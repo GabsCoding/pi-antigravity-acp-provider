@@ -5,7 +5,7 @@ import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import { resolveAntigravityAcpLaunch } from "./antigravity.js";
-import { redact } from "./errors.js";
+import { redact, redactTail } from "./errors.js";
 import { applyAcpProxyEnvironment } from "./proxy.js";
 import { applyCredentialStorageEnvironment, type CredentialStorageOptions } from "./credential-storage.js";
 const STDERR_LIMIT = 16 * 1024;
@@ -165,7 +165,7 @@ export class AntigravityProcess {
 		this.child = child;
 		child.stderr.setEncoding("utf8");
 		child.stderr.on("data", (chunk: string) => {
-			this.stderr = redact((this.stderr + chunk).slice(-STDERR_LIMIT));
+			this.stderr = redactTail(this.stderr + chunk, STDERR_LIMIT);
 			const lines = (this.stderrPartial + chunk).split("\n");
 			this.stderrPartial = lines.pop()!.slice(-STDERR_LINE_LIMIT);
 			for (const line of lines) {
@@ -256,7 +256,7 @@ export class AntigravityProcess {
 	): void {
 		if (this.settled) return;
 		this.settled = true;
-		resolve({ code, signal, stderrTail: redact(stderrTail) });
+		resolve({ code, signal, stderrTail: redactTail(stderrTail, STDERR_LIMIT) });
 	}
 }
 

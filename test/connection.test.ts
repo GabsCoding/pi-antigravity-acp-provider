@@ -190,6 +190,59 @@ describe("AntigravityAcpConnection", () => {
 		}
 	});
 
+	it("does not expose raw RequestError credentials in error causes", async () => {
+		const script = `
+			const readline = require("node:readline");
+			const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+			const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+			rl.on("line", (line) => {
+				if (!line.trim()) return;
+				const msg = JSON.parse(line);
+				if (msg.method === "initialize") {
+					send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "error-agent", version: "1.6.4" }, agentCapabilities: {} } });
+				} else if (msg.method === "session/new") {
+					send({ jsonrpc: "2.0", id: msg.id, error: {
+						code: -32000,
+						message: "Authentication failed Authorization: Bearer cause-message-token",
+						data: { details: "Authorization: Bearer cause-detail-token", api_key: "AIza1234567890abcdefghijkl" },
+					} });
+				}
+			});
+		`;
+		const connection = new AntigravityAcpConnection({
+			cwd: process.cwd(),
+			command: process.execPath,
+			args: ["-e", script],
+		});
+		try {
+			await connection.initialize();
+			const error = await connection.newSession(process.cwd()).catch((cause: unknown) => cause);
+			expect(error).toBeInstanceOf(AntigravityAcpError);
+			expect((error as AntigravityAcpError).code).toBe("auth");
+			const cause = (error as Error).cause;
+			const inspected = cause === undefined ? "" : [
+				(cause as Error).message,
+				String((cause as Error).stack ?? ""),
+				JSON.stringify(cause),
+				...Object.getOwnPropertyNames(cause as object).map((key) => {
+					const value = (cause as Record<string, unknown>)[key];
+					return typeof value === "string" ? value : JSON.stringify(value);
+				}),
+			].join("\n");
+			for (const secret of ["cause-message-token", "cause-detail-token", "AIza1234567890abcdefghijkl"]) {
+				expect(inspected).not.toContain(secret);
+			}
+			if (cause !== undefined) {
+				expect(cause).toBeInstanceOf(Error);
+				expect((cause as Error).name).toBe("RequestError");
+				expect((cause as Error & { code?: number }).code).toBe(-32000);
+				expect((cause as { data?: unknown }).data).toBeUndefined();
+			}
+		} finally {
+			await connection.close();
+		}
+	});
+
 	it("redacts secrets from plain request errors", async () => {
 		const connection = new AntigravityAcpConnection({
 			cwd: path.dirname(fakeAgent),
@@ -540,6 +593,45 @@ it("omits systemPrompt.append while forwarding eagerMcpServers for modern sessio
 		}
 	} finally {
 		await connection.close();
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("omits only unspecified enabledTools and sends explicit or emptied allowlists as []", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-connection-tool-meta-"));
+	const agentDir = path.join(root, "profile");
+	const configDir = path.join(agentDir, "antigravity-acp-provider");
+	fs.mkdirSync(configDir, { recursive: true });
+	const log = path.join(root, "calls.jsonl");
+	vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+	try {
+		for (const { config, disabledTools } of [
+			{ config: {}, disabledTools: ["run_workflow"] },
+			{ config: { enabledTools: [], nativeWorkflows: true }, disabledTools: [] },
+			{ config: { enabledTools: ["view_file"], nativeWorkflows: true, disabledTools: ["view_file"] }, disabledTools: ["view_file"] },
+			{ config: { enabledTools: ["run_workflow"], nativeWorkflows: false }, disabledTools: ["run_workflow"] },
+		]) {
+			fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify(config));
+			fs.writeFileSync(log, "");
+			const connection = new AntigravityAcpConnection({
+				cwd: root,
+				command: process.execPath,
+				args: [fakeAgent, "modern-meta"],
+				env: { ...process.env, FAKE_AGENT_LOG_FILE: log },
+			});
+			try {
+				await connection.newSession(root);
+				const entry = fs.readFileSync(log, "utf8").trim().split("\n")
+					.map((line) => JSON.parse(line) as { method: string; params?: { _meta?: { antigravity?: Record<string, unknown> } } })
+					.find((item) => item.method === "session/new");
+				const antigravity = entry?.params?._meta?.antigravity;
+				expect(antigravity).toEqual({ ...("enabledTools" in config && { enabledTools: [] }), disabledTools });
+			} finally {
+				await connection.close();
+			}
+		}
+	} finally {
+		vi.unstubAllEnvs();
 		fs.rmSync(root, { recursive: true, force: true });
 	}
 });

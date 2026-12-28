@@ -29,7 +29,8 @@ export function resolveAntigravityAcpLaunch(): AntigravityLaunch {
 	if (executable(userBin)) return { command: userBin, args: [], source: "user-bin" };
 
 	for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
-		if (!directory) continue;
+		// Only use absolute PATH entries: a relative entry could be hijacked by the workspace.
+		if (!directory || !path.isAbsolute(directory)) continue;
 		const candidate = path.join(directory, "agy_acp_server.par");
 		if (executable(candidate)) return directOrWrapper(candidate, "path");
 	}

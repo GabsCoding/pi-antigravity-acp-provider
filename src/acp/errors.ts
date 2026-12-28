@@ -42,16 +42,37 @@ export function errorMessage(cause: unknown): string {
 	return redact(String(cause));
 }
 
-export function redact(text: string): string {
+const ACP_HEADER_AUTH =
+	/((["'])name\2\s*:\s*(["'])authorization\3\s*,\s*(["'])value\4\s*:\s*)(["'])(?:\\.|(?!\5)[^\\])*\5/giu;
+const ACP_HEADER_AUTH_REVERSED =
+	/((["'])value\2\s*:\s*)(["'])(?:\\.|(?!\3)[^\\])*\3(\s*,\s*(["'])name\5\s*:\s*(["'])authorization\6)/giu;
+const JSON_QUOTED_AUTH = /((["'])authorization\2\s*:\s*)(["'])(?:\\.|(?!\3)[^\\])*\3/giu;
+
+function redactUnbounded(text: string): string {
 	return text
 		.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/giu, "$1<redacted>@")
 		.replace(/(?:AIza|sk-|npm_|gh[opurs]_)[A-Za-z0-9_-]{12,}/gu, "<redacted>")
 		.replace(/\b(?:ya29\.|1\/\/)[A-Za-z0-9._~+/-]{12,}/gu, "<redacted>")
 		.replace(/(\b(?:set-cookie|cookie)[ \t]*[:=][ \t]*)[^\r\n]+/giu, "$1<redacted>")
+		.replace(ACP_HEADER_AUTH, (_match, prefix: string, _nameQuote: string, _authQuote: string, _valueKeyQuote: string, valueQuote: string) =>
+			`${prefix}${valueQuote}<redacted>${valueQuote}`)
+		.replace(ACP_HEADER_AUTH_REVERSED, (_match, prefix: string, _keyQuote: string, valueQuote: string, tail: string) =>
+			`${prefix}${valueQuote}<redacted>${valueQuote}${tail}`)
+		.replace(JSON_QUOTED_AUTH, (_match, prefix: string, _keyQuote: string, valueQuote: string) =>
+			`${prefix}${valueQuote}<redacted>${valueQuote}`)
 		.replace(/(authorization\s*[:=]\s*(?:(?:bearer|basic)\s+)?)[^\s,;]+/giu, "$1<redacted>")
 		.replace(
 			/((?:["']?(?:access_token|refresh_token|id_token|client_secret|api[-_]?key)["']?)\s*[:=]\s*["']?)[^"'\s,;&}]+/giu,
 			"$1<redacted>",
-		)
-		.slice(0, 4_096);
+		);
+}
+
+export { redactUnbounded as redactSecrets };
+export function redact(text: string): string {
+	return redactUnbounded(text).slice(0, 4_096);
+}
+
+/** Redacts and keeps the latest `limit` characters, preserving late fatal output. */
+export function redactTail(text: string, limit: number): string {
+	return redactUnbounded(text).slice(-limit);
 }

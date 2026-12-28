@@ -62,9 +62,51 @@ export function resolveLegacyGeminiConfigPath(): string {
 export const DEFAULT_CONFIG_PATH = resolveDefaultPiConfigPath();
 export const LEGACY_GEMINI_CONFIG_PATH = resolveLegacyGeminiConfigPath();
 
+type ConfigFileState =
+	| { status: "missing" }
+	| { status: "ok"; value: Record<string, unknown> }
+	| { status: "corrupt" };
+
+function inspectConfigFile(file: string): ConfigFileState {
+	let raw: string;
+	try {
+		raw = fs.readFileSync(file, "utf8");
+	} catch (error) {
+		if (isMissingFileError(error)) return { status: "missing" };
+		return { status: "corrupt" };
+	}
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			return { status: "ok", value: parsed as Record<string, unknown> };
+		}
+	} catch {
+		// Malformed JSON is handled as a corrupt config below.
+	}
+	return { status: "corrupt" };
+}
+
+function isMissingFileError(error: unknown): boolean {
+	return typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+function failClosedConfig(): AntigravityAcpConfig {
+	return {
+		permissions: "default",
+		runtimeUpdates: "automatic",
+		toolActivity: "compact",
+		nativeWorkflows: false,
+		readonly: true,
+		orchestratorMode: "full-delegation",
+		disabledTools: [],
+	};
+}
+
 export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 	if (file === resolveConfigPath()) migrateConfig(file);
-	const parsed = readConfig(file);
+	const state = inspectConfigFile(file);
+	if (state.status === "corrupt") return failClosedConfig();
+	const parsed = state.status === "ok" ? state.value : {};
 	const contextWindow = parsed.contextWindow;
 	if (contextWindow !== undefined && (typeof contextWindow !== "number" || !Number.isInteger(contextWindow) ||
 		contextWindow <= MAX_OUTPUT_TOKENS || contextWindow > MAX_CONTEXT_WINDOW)) {
@@ -84,16 +126,6 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 		...(Array.isArray(parsed.enabledTools) ? { enabledTools: parseToolNames(parsed.enabledTools) } : {}),
 		disabledTools: parseToolNames(parsed.disabledTools),
 	};
-}
-
-function readConfig(file: string): Record<string, unknown> {
-	try {
-		const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
-	} catch {
-		// Missing or malformed configuration uses the documented defaults.
-	}
-	return {};
 }
 
 function parseToolNames(value: unknown): string[] {
@@ -126,7 +158,28 @@ export function resolveNativeCliPath(file = resolveConfigPath()): string | undef
 	return loadConfig(file).nativeCliPath;
 }
 
+function assertExistingConfigWritable(file: string): void {
+	let raw: string;
+	try {
+		raw = fs.readFileSync(file, "utf8");
+	} catch (error) {
+		if (isMissingFileError(error)) return;
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		throw new Error(`Refusing to overwrite corrupt config file ${file}: file is unreadable${code ? ` (${code})` : ""}.`);
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		throw new Error(`Refusing to overwrite corrupt config file ${file}: invalid JSON.`);
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new Error(`Refusing to overwrite corrupt config file ${file}: expected a JSON object.`);
+	}
+}
+
 function writeConfig(config: AntigravityAcpConfig, file: string): void {
+	assertExistingConfigWritable(file);
 	const directory = path.dirname(file);
 	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const temporary = `${file}.${process.pid}.tmp`;

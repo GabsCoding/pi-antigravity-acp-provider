@@ -52,6 +52,74 @@ describe("context window configuration", () => {
 	});
 });
 
+describe("fail-closed configuration", () => {
+	function configFile() {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-fail-closed-"));
+		directories.push(directory);
+		return path.join(directory, "config.json");
+	}
+
+	const restrictiveDefaults = {
+		permissions: "default",
+		runtimeUpdates: "automatic",
+		toolActivity: "compact",
+		nativeWorkflows: false,
+		readonly: true,
+		orchestratorMode: "full-delegation",
+		disabledTools: [],
+	};
+
+	it("uses documented defaults when config.json is missing (ENOENT)", () => {
+		const directory = path.dirname(configFile());
+		const file = path.join(directory, "missing", "config.json");
+		expect(loadConfig(file)).toEqual({
+			permissions: "yolo",
+			runtimeUpdates: "automatic",
+			toolActivity: "compact",
+			nativeWorkflows: false,
+			disabledTools: [],
+		});
+	});
+
+	it.each(["", "{", '{"permissions":"default"', "not-json"])("fails closed for malformed JSON %j", (content) => {
+		const file = configFile();
+		fs.writeFileSync(file, content);
+		expect(loadConfig(file)).toEqual(restrictiveDefaults);
+	});
+
+	it.each(["[]", '["yolo"]', '"yolo"', "null", "42", "true"])("fails closed for non-object JSON %s", (content) => {
+		const file = configFile();
+		fs.writeFileSync(file, content);
+		expect(loadConfig(file)).toEqual(restrictiveDefaults);
+	});
+
+	it.each([
+		["malformed JSON", '{"permissions":"default"'],
+		["non-object JSON", '["yolo"]'],
+	])("refuses to overwrite corrupt config on save (%s)", (_label, content) => {
+		const file = configFile();
+		fs.writeFileSync(file, content);
+		expect(() => savePermissionMode("yolo", file)).toThrow(/corrupt config file/);
+		expect(() => savePermissionMode("yolo", file)).toThrow(file);
+		expect(fs.readFileSync(file, "utf8")).toBe(content);
+	});
+
+	it.skipIf(process.platform === "win32" || (typeof process.getuid === "function" && process.getuid() === 0))(
+		"fails closed and refuses to overwrite an unreadable config file",
+		() => {
+			const file = configFile();
+			fs.writeFileSync(file, JSON.stringify({ permissions: "default" }));
+			fs.chmodSync(file, 0o000);
+			try {
+				expect(loadConfig(file)).toEqual(restrictiveDefaults);
+				expect(() => savePermissionMode("yolo", file)).toThrow(/corrupt config file/);
+			} finally {
+				fs.chmodSync(file, 0o600);
+			}
+		},
+	);
+});
+
 describe("permission configuration", () => {
 	it("defaults to yolo and persists an explicit safer mode", () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-config-"));
