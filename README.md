@@ -65,7 +65,7 @@ Native RDD/4R review tools (`gentle_review`, `gentle_review_capture`, `gentle_re
 
 ## Quick Start (Gentle Shell & Pi)
 
-1. **Install and log in with the unmodified official `agy` CLI.** Tested baseline: `agy 1.6.4`. Use the official CLI login; this provider does not extract credentials or modify the binary. Verify the absolute CLI path and keep the output for `nativeCliPath`:
+1. **Install and log in with the unmodified official `agy` CLI.** Tested baseline: `agy 1.6.4`. Use the official CLI login; this provider does not extract credentials or modify the binary. Verify that `agy` is on your `PATH`:
 
    ```bash
    command -v agy
@@ -121,25 +121,24 @@ Native RDD/4R review tools (`gentle_review`, `gentle_review_capture`, `gentle_re
 
    Use `pi list` to confirm the configured package.
 
-3. **Point to your `agy` CLI and enable `auto` orchestration.** Edit the provider `config.json` for your host and set `nativeCliPath` to the absolute path from `command -v agy`:
+3. **Enable `auto` orchestration.** The provider uses `agy acp` automatically when `agy` is in an absolute `PATH` directory. Edit the provider `config.json` for your host:
 
    - Gentle Shell: `~/.gentle-shell/agent/antigravity-acp-provider/config.json`
    - Vanilla Pi: `~/.pi/agent/antigravity-acp-provider/config.json`
 
    ```json
    {
-     "nativeCliPath": "/absolute/path/to/agy",
      "orchestratorMode": "auto"
    }
    ```
 
-   Create the `antigravity-acp-provider` directory first if it does not exist yet. Alternatively, override with `AGY_ACP_CLI`:
+   Create the `antigravity-acp-provider` directory first if it does not exist yet. If `agy` is not on the `PATH` that Pi sees, or you want a specific binary, set `"nativeCliPath": "/absolute/path/to/agy"` in the same file or override it with `AGY_ACP_CLI`:
 
    ```bash
    AGY_ACP_CLI="$(command -v agy)" pi
    ```
 
-   `nativeCliPath` and `AGY_ACP_CLI` must be the absolute path to an executable `agy` CLI; an invalid path fails instead of falling back to another runtime or account. When neither is set, the provider uses the standalone managed ACP runtime.
+   `nativeCliPath` and `AGY_ACP_CLI` must be the absolute path to an executable `agy` CLI; an invalid path fails instead of falling back to another runtime or account. Set `AGY_ACP_CLI=""` to use the standalone runtime instead. See [Runtime selection](#runtime-selection).
 
 4. **Restart Gentle Shell / Pi and verify.** Run `/antigravity-acp setup` (or `/antigravity-acp doctor`) to verify auth and refresh discovered `antigravity-acp-cli` models, then pick an `antigravity-acp-cli` model in `/model`. You can also set the mode interactively with `/antigravity-acp orchestrator auto`.
 
@@ -153,7 +152,9 @@ Native RDD/4R review tools (`gentle_review`, `gentle_review_capture`, `gentle_re
    }
    ```
 
-> **Permission default:** `permissions` defaults to `"yolo"` for upstream parity, which allows Antigravity-native commands and edits without confirmation. Opt into per-action confirmations with `/antigravity-acp permissions default` or `"permissions": "default"` in `config.json`. `full-delegation` automatically suppresses `--dangerously-skip-permissions`.
+> **Permission default:** `permissions` defaults to `"default"`, which asks before sensitive operations. `"yolo"` allows Antigravity-native commands and edits without confirmation and requires an explicit opt-in through `/antigravity-acp permissions yolo` or `config.json`. An invalid value or corrupt config fails closed to `"default"`. `full-delegation` automatically suppresses `--dangerously-skip-permissions`.
+>
+> **Upgrading:** earlier versions defaulted to `"yolo"` and could save it to `config.json`. A saved value is kept; run `/antigravity-acp permissions default` to reset it.
 
 ## Commands
 
@@ -190,8 +191,8 @@ Settings live in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` —
 | Key | Default | Description |
 | --- | --- | --- |
 | `orchestratorMode` | unset (resolves to `default`) | `default`, `auto`, `organic`, or `full-delegation`. See [Operating modes](#operating-modes). |
-| `nativeCliPath` | unset | Absolute path to an executable `agy` CLI. `AGY_ACP_CLI` overrides it when set. |
-| `permissions` | `"yolo"` | `"yolo"`, `"auto_edit"`, or `"default"`. Upstream parity default; set `"default"` for per-action confirmations. |
+| `nativeCliPath` | unset (finds `agy` on `PATH`) | Absolute path to an executable `agy` CLI. `AGY_ACP_CLI` overrides it when set, even to an empty string. |
+| `permissions` | `"default"` | `"default"`, `"auto_edit"`, or `"yolo"`. `"yolo"` is an explicit opt-in; invalid values and corrupt config files fail closed to `"default"`. |
 | `runtimeUpdates` | `"automatic"` | `automatic`, `notify`, or `manual` for the managed runtime. See [Runtime Updates](docs/RUNTIME-UPDATES.md). |
 | `toolActivity` | `"compact"` | `compact`, `off`, or `full`. |
 | `contextWindow` | `450000` | Integer from `65537` to `1000000`. Pi compacts above `contextWindow - reserveTokens` (`433,616` tokens with Pi's default reserve). Applies to both backends; restart Pi after changing it. |
@@ -206,7 +207,9 @@ Environment overrides:
 
 | Variable | Effect |
 | --- | --- |
-| `AGY_ACP_CLI` | Absolute path to executable `agy`; overrides `nativeCliPath` and selects the native CLI backend when set. |
+| `AGY_ACP_CLI` | Absolute path to executable `agy`; overrides `nativeCliPath` and selects the native CLI backend. An empty value (`AGY_ACP_CLI=""`) selects the standalone runtime. |
+| `AGY_ACP_BIN` | Path to a standalone ACP server binary. Selects the standalone runtime over an `agy` found on `PATH`, but not over `AGY_ACP_CLI` or `nativeCliPath`. |
+| `PI_ANTIGRAVITY_AGY_BIN` | `agy` binary used by `ask_antigravity` headless runs (default: `agy` on `PATH`). Does not affect the ACP backend. |
 | `AGY_ACP_ORCHESTRATOR_MODE` | Overrides persisted `orchestratorMode` for `default`, `auto`, `organic`, and `full-delegation`. |
 | `GENTLE_PI_ORCHESTRATOR_MODE` | During `auto` resolution, forces `organic` or `full-delegation`. |
 | `GENTLE_PI_AGENTS_CHILD=1` | Marks a child worker; bypasses `full-delegation` coordinator isolation and provisioning. Skip-permission flags remain forbidden for child profiles in `full-delegation` or `organic`. |
@@ -236,15 +239,25 @@ Environment overrides:
 - Verifies managed ACP runtime installs and updates against an Ed25519-signed catalog (`automatic`, `notify`, or `manual` update modes).
 - Supports interactive browser OAuth, automatic SSH/headless OAuth relay, and `GEMINI_API_KEY` authentication for the standalone runtime.
 
+### Runtime selection
+
+The provider uses the first match:
+
+1. `AGY_ACP_CLI`; an empty value selects the standalone runtime.
+2. `nativeCliPath` in `config.json`.
+3. `AGY_ACP_BIN`, which selects the standalone runtime.
+4. The official `agy` CLI found in an absolute `PATH` directory.
+5. The official standalone runtime as a fallback.
+
 ### Native `agy` CLI backend
 
-Set `nativeCliPath` or `AGY_ACP_CLI` to use the installed official `agy` CLI. The provider runs `agy acp` in the Pi session's working directory and uses the CLI's own credentials without touching the standalone runtime's login. `/antigravity-acp setup` probes the CLI. Pi tools use the same authenticated loopback HTTP MCP bridge as the standalone backend, and no `mcp_config.json` is needed.
+This is the preferred backend, used automatically when `agy` is on `PATH`. The provider runs `agy acp` in the Pi session's working directory and uses the CLI's own credentials without touching the standalone runtime's login. `/antigravity-acp setup` probes the CLI. Pi tools use the same authenticated loopback HTTP MCP bridge as the standalone backend, and no `mcp_config.json` is needed.
 
-The native backend does not support managed updates, Pi-side quota checks or account changes, or cross-restart ACP session restoration. `/antigravity-acp logout` prints `agy` auth guidance instead of clearing credentials. Unset `AGY_ACP_CLI` and `nativeCliPath` to return to the standalone runtime; an invalid explicit CLI path fails rather than falling back.
+The native backend does not support managed updates, Pi-side quota checks or account changes, or cross-restart ACP session restoration. `/antigravity-acp logout` prints `agy` auth guidance instead of clearing credentials. Set `AGY_ACP_CLI=""` to use the standalone runtime; an invalid explicit CLI path fails rather than falling back.
 
 ### Standalone runtime discovery and environment
 
-- **Binary order:** `AGY_ACP_BIN` → managed `~/.local/opt/agy-acp/current/` → `~/.local/bin/agy_acp_server.par` → `PATH` → automatic download from the official ACP registry. A global `agy` command is not required for the standalone runtime.
+- **Binary order:** `AGY_ACP_BIN` → managed `~/.local/opt/agy-acp/current/` → `~/.local/bin/agy_acp_server.par` → `agy_acp_server` on `PATH` → automatic download of a signed-catalog release from `dl.google.com`. A global `agy` command is not required for the standalone runtime.
 - **Proxies:** Loopback MCP traffic bypasses proxies. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` are preserved. On macOS with no explicit proxy env, enabled system HTTP proxies are probed to avoid unsupported SOCKS auto-selection. Set `PI_ANTIGRAVITY_ACP_PROXY` to an HTTP/HTTPS URL to override child proxy settings without modifying the parent environment.
 - **Node and TLS:** Standalone Pi builds need `node` or `nodejs` on `PATH` (or `NODE` set). `SSL_CERT_FILE` is preserved, falling back to `NIX_SSL_CERT_FILE` or a system CA bundle.
 
@@ -274,7 +287,9 @@ Set `PI_ANTIGRAVITY_ACP_OAUTH_MODE=manual` or `browser` to override auto-detecti
 
 ### Credentials and switching Google accounts
 
-Each Pi profile stores its Google token under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/gemini/antigravity-acp/`; Pi's auth store holds only a non-secret marker. Credentials are isolated per profile and are not shared with `GEMINI_HOME`, macOS Keychain, or other Antigravity clients.
+With the native backend, `agy` manages authentication and the provider does not check it. The rest of this section applies to the standalone runtime.
+
+The official ACP server stores each Pi profile's Google token under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/gemini/antigravity-acp/`. The provider never opens or reads `acp_token.json`; it only checks that the file exists and is not empty, so `oauth-present` in `doctor` does not prove the login is still valid. For Google logins, Pi's auth store holds only a non-secret marker. Credentials are isolated per profile and are not shared with `GEMINI_HOME`, macOS Keychain, or other Antigravity clients.
 
 - **Switch accounts:** close other Pi processes using the profile and run `/login antigravity-acp` (clears the profile's previous cached token and ACP bindings before sign-in).
 - **Logout:** run `/antigravity-acp logout` (or `account`) to delete the profile's Google token and saved bindings, plus Pi's `/logout` to remove the auth marker or stored API key.
@@ -355,7 +370,7 @@ Managed runtime installs default to `automatic` updates; see [Runtime Updates](d
 
 This provider is intended for personal use with the unmodified official `agy` CLI or official standalone ACP runtime and official login. It supports official ACP/MCP usage, rules, and `settings.json` customization. It does not extract OAuth tokens, call private endpoints, act as an OpenAI-compatible or raw model proxy, use `enabledTools: []` to repurpose Antigravity as a raw model backend, or support account sharing or reselling. `auto` and `organic` are the recommended everyday defaults; use `full-delegation` only when coordinator isolation is needed, understanding that Pi still directs orchestration.
 
-Read [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) for the full Section 6 notice. This summary is not legal advice; review the [Google Antigravity Additional Terms](https://antigravity.google/terms/) and re-check them when `agy` or the operating mode changes.
+**Read [Terms of Service Compliance](docs/TOS-COMPLIANCE.md)** for the full audit and residual risks, and [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) for mode behavior and the Section 6 notice. This summary is not legal advice; review the [Google Antigravity Additional Terms](https://antigravity.google/terms/) and re-check them when `agy` or the operating mode changes.
 
 ### Antigravity Terms (Section 6(b)) Risk Overview
 
@@ -390,6 +405,7 @@ See [Maintenance](docs/MAINTENANCE.md) for release, CI, and runtime-catalog sign
 
 ## Documentation & License
 
+- [Terms of Service Compliance](docs/TOS-COMPLIANCE.md) — runtime selection, authentication delegation, client identification, and residual risks.
 - [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) — orchestrator modes, permission defaults, lossless Pi transcript continuity with bounded ACP payloads, and the Section 6 notice.
 - [Diagnostics](docs/DIAGNOSTICS.md) — debug logs, lifecycle events, and troubleshooting.
 - [Runtime Updates](docs/RUNTIME-UPDATES.md) — signed catalog trust model and update modes.

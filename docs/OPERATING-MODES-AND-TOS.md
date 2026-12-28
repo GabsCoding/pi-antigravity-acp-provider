@@ -4,6 +4,8 @@ This guide explains how `orchestratorMode` changes provider behavior, how permis
 
 > This document is informational, not legal advice. Google owns the final interpretation of its terms.
 
+For the full compliance audit, including runtime selection, authentication, client identification, and residual risks, see [docs/TOS-COMPLIANCE.md](./TOS-COMPLIANCE.md).
+
 ## Operating modes
 
 `orchestratorMode` is stored in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (default Pi agent dir: `~/.pi/agent`). Change it with `/antigravity-acp orchestrator <mode>` or edit the config directly. `AGY_ACP_ORCHESTRATOR_MODE` overrides the persisted value.
@@ -30,7 +32,7 @@ Because resolution happens per turn, Gentle Shell profiles can switch between `o
 
 When `full-delegation` is active for a non-child process:
 
-- **Isolated profile:** the provider launches `agy acp` with `--gemini-dir <config-root>/profiles/full-delegation --app-data-dir <app-data-dir>` (default app data dir: `antigravity-acp`). A custom `AGY_ACP_GEMINI_DIR` override still applies when set, uses that directory, and disables automatic `settings.json` provisioning (`src/config.ts:244`, `src/acp/native-cli.ts:47`), so the default `write_file(*)` / `command(*)` deny policy is not automatically provisioned for custom `--gemini-dir` directories.
+- **Isolated profile:** the provider launches `agy acp` with `--gemini-dir <config-root>/profiles/full-delegation --app-data-dir <app-data-dir>` (default app data dir: `antigravity-acp`). A custom `AGY_ACP_GEMINI_DIR` override still applies when set, uses that directory, and disables automatic `settings.json` provisioning (`nativeProfile` in `src/config.ts`, `resolveNativeAgy` in `src/acp/native-cli.ts`), so the default `write_file(*)` / `command(*)` deny policy is not automatically provisioned for custom `--gemini-dir` directories.
 - **Provisioned `settings.json` (managed profile only):** when no custom `AGY_ACP_GEMINI_DIR` is set, a private `settings.json` is written inside the isolated profile:
 
   ```json
@@ -55,35 +57,39 @@ When `full-delegation` is active for a non-child process:
 
   For the managed profile, Antigravity-native direct project writes and commands are always denied. Eager `pi-bridge` MCP tools are always allowed, and `pi-ext` MCP tools — remaining bridged Pi tools outside the excluded mutating core tools (`write`, `edit`, `bash`, `bash_background`, `powershell`, `codemode`) — are auto-allowed only when provider `permissions` is `"yolo"`, avoiding repeated MCP confirmations while those mutating core tools remain excluded from both bridge servers.
 - **Restricted MCP bridge:** Pi mutating tools (`write`, `edit`, `bash`, `bash_background`, `powershell`, `codemode`) are excluded from both `pi-bridge` and `pi-ext`, so Antigravity cannot call `bash_background`, `powershell`, or `codemode` through MCP in this mode. Only safe core tools — `read`, `ls`, `grep`, `find`, `todo`, `ask_user_choice`, `ask_user_question`, `gentle_odd_phase`, `gentle_review`, `gentle_review_capture`, `gentle_review_capture_group`, `gentle_review_run`, `subagent_*`, `mem_*`, and `mcp__codegraph__*` — are eligible for the eager `pi-bridge` server: `subagent_*` packs at tier 0, while review/todo/choice/phase tools pack at tier 1 under the `48 KiB` eager budget (tier-0 tools can fill that budget first). Remaining bridged Pi tools outside the excluded mutating core tools stay on the lazy `pi-ext` server, where `settings.json` allows `mcp(pi-ext/*)` only when provider `permissions` is `"yolo"` and otherwise leaves them under plugin approval. The `gentle_review_scope` tool is always excluded from MCP projection because it is an internal reviewer-subagent scope tool. Native RDD/4R review tools expose the same model-only Pi review tool surface as native Pi models through `pi-bridge`, while Pi's host-side ordinary interactive consent, approval, and review authority remain owned by Pi.
-- **Both backends:** on the standalone managed runtime (no `nativeCliPath`/`AGY_ACP_CLI`), the restricted MCP bridge, default-only permission policy (no `yolo`), and profile isolation still apply; `--gemini-dir` launch flags and `settings.json` provisioning apply only to the native CLI backend.
+- **Both backends:** on the standalone runtime (selected with `AGY_ACP_CLI=""` or `AGY_ACP_BIN`, or used as the fallback when no `agy` CLI is configured or found on `PATH`), the restricted MCP bridge, default-only permission policy (no `yolo`), and profile isolation still apply; `--gemini-dir` launch flags and `settings.json` provisioning apply only to the native CLI backend.
 - **No permission bypass:** `--dangerously-skip-permissions` is never passed for a restricted `full-delegation` coordinator, regardless of the configured `permissions` value.
 - **Child workers:** a process started with `GENTLE_PI_AGENTS_CHILD=1` bypasses coordinator isolation and provisioning, so a delegated child worker can retain its own scoped permissions. Skip-permission launch flags remain forbidden for child profiles running in `full-delegation` or `organic` modes.
 
 ## Permissions default
 
-`permissions` defaults to `"yolo"` for upstream parity with [`zacbemis/pi-antigravity-acp-provider`](https://github.com/zacbemis/pi-antigravity-acp-provider). In this mode Antigravity-native commands and edits run without confirmation, and the native CLI may receive `--dangerously-skip-permissions`.
+`permissions` defaults to `"default"`, which asks before sensitive operations. `"yolo"` is an explicit opt-in: Antigravity-native commands and edits run without confirmation, and the native CLI may receive `--dangerously-skip-permissions`.
 
-To opt into per-action confirmations:
+To opt into `yolo`:
 
 ```text
-/antigravity-acp permissions default
+/antigravity-acp permissions yolo
 ```
 
 Or set it in `config.json`:
 
 ```json
 {
-  "permissions": "default"
+  "permissions": "yolo"
 }
 ```
+
+A missing or invalid `permissions` value resolves to `"default"`. An unreadable or corrupt config file also resolves to `"default"`, and additionally enables `readonly` and `full-delegation`.
+
+Earlier versions defaulted to `"yolo"` and could write it to `config.json` when any setting was saved. A saved value is kept after upgrading; run `/antigravity-acp permissions default` to reset it.
 
 Available modes:
 
 | Mode | Behavior |
 | --- | --- |
-| `yolo` | Allow commands and edits automatically (default). |
+| `default` | Ask before sensitive operations (default). |
 | `auto_edit` | Allow edits automatically; commands may ask. Exposed as `auto-edit` in the command selector. |
-| `default` | Ask before sensitive operations. |
+| `yolo` | Allow commands and edits automatically (explicit opt-in). |
 
 Notes:
 
@@ -130,11 +136,11 @@ When the system instructions plus the current Pi user request exceed the `180,00
 
 ## Google Antigravity Additional Terms (Section 6) — Transparent Notice
 
-This section is a plain-language notice, not legal advice. Review the official [Google Antigravity Additional Terms](https://antigravity.google/terms/); Google owns the final interpretation.
+This section is a plain-language notice, not legal advice. [docs/TOS-COMPLIANCE.md](./TOS-COMPLIANCE.md) has the detailed audit. Review the official [Google Antigravity Additional Terms](https://antigravity.google/terms/); Google owns the final interpretation.
 
 ### Intended and supported use
 
-- **Personal use only** with the unmodified official `agy` CLI (or the official managed standalone ACP runtime) and the official CLI login flow.
+- **Personal use only** with the unmodified official `agy` CLI (preferred automatically when `agy` is on `PATH`) or the official standalone ACP runtime as a fallback, each with its own official login flow.
 - Use official mechanisms: ACP over `agy acp`, official MCP servers such as `pi-bridge` and `pi-ext`, rules, `settings.json` customization, and ordinary subagent/tool invocation (including headless `agy -p` through `ask_antigravity`).
 - This provider does not patch or replace the `agy` binary, extract OAuth tokens, call private or undocumented endpoints, bypass the runtime, or support account sharing or reselling.
 
