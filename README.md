@@ -9,9 +9,10 @@ A [Pi](https://github.com/earendil-works/pi) provider for **Google Antigravity**
 
 - **Live `orchestratorMode: "auto"`** — resolves the active Gentle Shell profile on every turn, switching between `organic`, `full-delegation`, and `default` behavior without restarting or forking Gentle Shell.
 - **Eager/lazy MCP split** — `pi-bridge` packs priority Pi tools eagerly up to `48 KB`; additional tools move to the lazy `pi-ext` server and are discovered on demand.
+- **Native RDD / 4R review tool bridging** — `gentle_review`, `gentle_review_capture`, `gentle_review_capture_group`, and `gentle_review_run` expose the same model-only Pi review tool surface as native Pi models through `pi-bridge` in both `organic`/`default` and `full-delegation` modes; `gentle_review_scope` stays excluded, and Pi's host-side ordinary interactive consent and authority controller remain preserved. Review tools are prioritized at tier 1 under the `48 KiB` eager `pi-bridge` budget (tier-0 `subagent_*` tools pack first when they fill that budget).
 - **Deferred async subagent delivery** — `subagent_run` is forced to background mode over MCP, and `ask_antigravity` background results are delivered back into the session when they settle.
 - **Lossless mid-session context continuity** — a conversation-first `180,000`-byte ACP prompt budget bounds the outgoing payload while keeping Pi's own transcript 100% lossless, using best-effort `0o600` indexed Markdown spillover files when prompt budget allows, without mutating or auto-compacting Pi's transcript. Oversized requests (`> 180 KB`), including Pi compaction prompts (`/compact`, overflow compaction, and `/tree` branch summarization), are split into sequential official-ACP UTF-8 chunks (up to `16` chunks, `<= 180,000` bytes each) instead of being rejected or truncated.
-- **Full-delegation coordinator isolation** — isolated `--gemini-dir` profile, provisioned `settings.json`, restricted MCP tool projection, and suppressed permission-skip flags.
+- **Full-delegation coordinator isolation** — restricted MCP tool projection, default-only permission policy, and profile-key isolation apply on both backends; the native CLI also gets an isolated `--gemini-dir` profile, provisioned `settings.json`, and suppressed permission-skip flags.
 
 ## Architecture
 
@@ -59,6 +60,8 @@ flowchart LR
 - **ACP Provider Core:** config drives the runtime, which builds the bounded `180 KB` prompt with optional `0o600` spillover.
 - **Split MCP Bridge:** eager `pi-bridge` tools stay within `48 KB`; overflow and external MCP tools load lazily from `pi-ext`.
 - **Antigravity ACP:** the connection streams JSON-RPC to the official Antigravity CLI with isolated `--gemini-dir` profiles.
+
+Native RDD/4R review tools (`gentle_review`, `gentle_review_capture`, `gentle_review_capture_group`, `gentle_review_run`) expose the exact same model-only Pi review tool surface as native Pi models through `pi-bridge`, keeping `gentle_review_scope` excluded and preserving Pi's host-side ordinary interactive consent and authority controller. They are prioritized at tier 1 under the `48 KiB` eager `pi-bridge` budget, so tier-0 `subagent_*` tools pack ahead of them when both cannot fit and unconditional eager placement is not promised. Antigravity ends any single MCP tool call after `180 s`. If one `gentle_review_run` call exceeds that ceiling, the current ACP turn's Pi tool slice has already closed (`toolUse`) while Pi finishes the call, so prefer discrete `gentle_review` + `gentle_review_capture_group` calls, or resume by `lineageId` on the next turn once Pi returns control.
 
 ## Quick Start (Gentle Shell & Pi)
 
@@ -218,7 +221,7 @@ Environment overrides:
 | `default` | Standard provider behavior with normal Pi MCP tools and configured permissions. |
 | `auto` | Recommended for Gentle Shell Terminal and GPUI. Detects the active profile live per turn between `organic`, `full-delegation`, and `default`, without restarting or forking Gentle Shell. |
 | `organic` | Uses the unmodified `agy` profile; the coordinator executes understood work inline with native write and command tools available. |
-| `full-delegation` | Coordinator isolation: isolated `--gemini-dir` profile, provisioned `settings.json` denying direct `write_file(*)`/`command(*)`, allowing `mcp(pi-bridge/*)` in `default`/`auto_edit` and both `mcp(pi-bridge/*)` and `mcp(pi-ext/*)` when provider `permissions` is `"yolo"`; excluded mutating core Pi tools (`write`, `edit`, `bash`, `bash_background`, `codemode`) are omitted from the MCP bridge, remaining bridged Pi tools outside that excluded set are served by `pi-ext` when not packed eagerly into `pi-bridge`, and `--dangerously-skip-permissions` is suppressed. Child workers with `GENTLE_PI_AGENTS_CHILD=1` bypass coordinator isolation. |
+| `full-delegation` | Coordinator isolation on both native and standalone backends: restricted MCP projection omits mutating core Pi tools (`write`, `edit`, `bash`, `bash_background`, `powershell`, `codemode`) and forbids `yolo` (reported as `default`); the native CLI additionally gets an isolated `--gemini-dir` profile, provisioned `settings.json` denying direct `write_file(*)`/`command(*)`, allowing `mcp(pi-bridge/*)` in `default`/`auto_edit` and both `mcp(pi-bridge/*)` and `mcp(pi-ext/*)` when provider `permissions` is `"yolo"`, and suppressed `--dangerously-skip-permissions`. Remaining bridged Pi tools outside that excluded set are served by `pi-ext` when not packed eagerly into `pi-bridge`. Child workers with `GENTLE_PI_AGENTS_CHILD=1` bypass coordinator isolation. |
 
 `auto` resolves from `GENTLE_PI_ORCHESTRATOR_MODE`, then active coordinator instructions, then `profiles.json` in the Gentle Shell config home (`GENTLE_PI_CONFIG_HOME`, `GENTLE_SHELL_CONFIG_HOME`, or `gentle-ai` beside the Pi agent directory). See [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) for details and the Section 6 notice.
 
@@ -337,7 +340,7 @@ A turn that fails with a provider error also carries one entry in the assistant 
 { type: "antigravity-acp:error", timestamp, error: { name, message, code }, details? }
 ```
 
-`error.code` is one of `auth`, `model`, `protocol`, `quota`, `spawn`, `timeout`, `process_exit`, `invalid_input`, or `aborted`. Quota errors add `details`:
+`error.code` is one of `auth`, `model`, `protocol`, `quota`, `overflow`, `spawn`, `timeout`, `process_exit`, `invalid_input`, or `aborted`. Quota errors add `details`:
 
 - Account quota exhausted: `{ reason: "account_exhausted", model, resetAt? }`, with `resetAt` as an ISO 8601 time.
 - Persistent 429 `RESOURCE_EXHAUSTED`: `{ reason: "rate_limited", retries, nextRetryMs? }`.
@@ -369,7 +372,7 @@ Read [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) fo
 ## Compatibility
 
 - **Node.js:** `>=22.19.0` (CI tests 22.19.0 and 24).
-- **Pi and ACP:** Supports Pi 1.5.x+ (CI uses Pi 1.7.0), ACP SDK 2.12.x, and ACP protocol 1 (uses the full-v1 `/unstable` entrypoint for draft usage/lifecycle fields; does not enable experimental ACP v2).
+- **Pi and ACP:** Supports Pi 1.5.x+ (CI uses Pi 1.8.0), ACP SDK 2.12.x, and ACP protocol 1 (uses the full-v1 `/unstable` entrypoint for draft usage/lifecycle fields; does not enable experimental ACP v2).
 - **Platforms:** Linux x64/ARM64 (glibc only; Alpine/musl is rejected), macOS ARM64/Intel (see the Intel macOS caveat), and Windows x64/ARM64. The bundled signed catalog approves Antigravity ACP releases through `1.5.2`.
 
 ## Development

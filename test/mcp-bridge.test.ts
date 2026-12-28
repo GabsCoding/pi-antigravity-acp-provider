@@ -25,6 +25,118 @@ const tools: Tool[] = [
 	},
 ];
 
+const rawReviewSchema = (schema: unknown): Tool["parameters"] => schema as Tool["parameters"];
+
+// Mirrors the real Gentle Shell gentle_review* parameter schemas in gentle-pi
+// (REVIEW_CONTROLLER_PARAMETERS, REVIEW_CAPTURE_PARAMETERS,
+// REVIEW_CAPTURE_GROUP_PARAMETERS, and the gentle_review_run tool declaration).
+const REVIEW_JSON_STRING = { type: "string", pattern: "^\\s*\\{" } as const;
+const REVIEW_JSON_ARGUMENT = { anyOf: [REVIEW_JSON_STRING, { type: "object" }] } as const;
+const REAL_GENTLE_REVIEW_SCHEMAS: Record<string, unknown> = {
+	gentle_review: {
+		type: "object",
+		additionalProperties: false,
+		required: ["operation"],
+		properties: {
+			operation: {
+				type: "string",
+				enum: [
+					"start", "answer-consent", "advance", "acknowledge-approved", "status",
+					"select-intended-untracked", "export", "import", "inspect", "reset",
+					"recover", "abandon", "repair", "assess",
+				],
+				description: "Controller operation. Inspect authority before start. Reset routes to native review reclaim (lineage, actor, reason) after a fresh UI confirmation.",
+			},
+			lineageId: { type: "string", description: "Bounded review lineage identifier. A failed start creates no lineage; unusable with status or advance." },
+			selectionBinding: { type: "string", description: "Opaque provider-issued intended-untracked selection binding from inspect or STATUS." },
+			intendedUntracked: { type: "array", items: { type: "string" }, description: 'Repository-relative paths selected from the provider binding. Inspect-only with untrackedScope "select"; ASSESS ignores an empty array.' },
+			untrackedScope: { type: "string", enum: ["exclude", "select"], description: 'Inspect selection: "exclude" forbids intendedUntracked; "select" includes the supplied paths. ASSESS ignores valid scope defaults without selected paths.' },
+			changeName: { type: "string" },
+			idempotencyKey: { type: "string" },
+			transition: { type: "string" },
+			input: {
+				anyOf: [...REVIEW_JSON_ARGUMENT.anyOf, { type: "null" }],
+				description: "A JSON object or serialized object string.",
+			},
+			outputPath: { type: "string" },
+			inputPath: { type: "string" },
+			operationId: { type: "string" },
+			lineageIds: { type: "string" },
+			workspaceRoot: { type: "string" },
+		},
+	},
+	gentle_review_capture: {
+		type: "object",
+		additionalProperties: false,
+		required: ["lineageId", "collectBinding"],
+		properties: {
+			lineageId: { type: "string", minLength: 1, description: "Exact lineage from the current provider-issued collect transition." },
+			collectBinding: { ...REVIEW_JSON_ARGUMENT, description: "JSON object or serialized exact copy of one complete provider-owned collect input." },
+			reviewerForecastId: { type: "string", description: "Echo cost_forecast.forecast_id if issued." },
+			reviewerRunAcknowledged: { type: "boolean", description: "Approve one Pi relay up to the forecast run count." },
+			correctionLines: { type: "integer", minimum: 1, description: "Correction-plan slot only: positive diff lines within provider bounds." },
+			workspaceRoot: { type: "string" },
+		},
+	},
+	gentle_review_capture_group: {
+		type: "object",
+		additionalProperties: false,
+		required: ["lineageId", "collectBindings"],
+		properties: {
+			lineageId: { type: "string", minLength: 1, description: "Exact lineage from the current provider-issued collect transition." },
+			collectBindings: { type: "array", minItems: 1, items: REVIEW_JSON_ARGUMENT, description: "Ordered JSON objects or serialized exact copies of the complete current STATUS materialize reviewer collect set." },
+			reviewerForecastId: { type: "string" },
+			reviewerRunAcknowledged: { type: "boolean" },
+			workspaceRoot: { type: "string" },
+		},
+	},
+	gentle_review_run: {
+		type: "object",
+		additionalProperties: false,
+		properties: {
+			workspaceRoot: { type: "string" },
+			baseRef: { type: "string" },
+			committedOnly: { type: "boolean", enum: [true] },
+			lineageId: { type: "string" },
+			lenses: { type: "array", minItems: 1, maxItems: 4, items: { type: "string", enum: ["risk", "resilience", "readability", "reliability"] } },
+			lensesReason: { type: "string" },
+			requestContextPath: { type: "string" },
+			untrackedScope: { type: "string", enum: ["exclude", "select"] },
+			intendedUntracked: { type: "array", items: { type: "string" } },
+			escalate: {
+				type: "object",
+				additionalProperties: false,
+				required: ["item", "reason"],
+				description: "Pass the same escalate you named on assess so the run's assessment and START reflect it and make review due: {item: integer 1-6 high-risk item, reason: one line, non-empty, at most 500 UTF-8 bytes}.",
+				properties: {
+					item: { type: "integer", minimum: 1, maximum: 6 },
+					reason: { type: "string", minLength: 1 },
+				},
+			},
+		},
+	},
+};
+const REVIEW_TOOL_NAMES = [
+	"gentle_review",
+	"gentle_review_capture",
+	"gentle_review_capture_group",
+	"gentle_review_run",
+] as const;
+const reviewTools: Tool[] = REVIEW_TOOL_NAMES.map((name) => ({
+	name,
+	description: `Native ${name}`,
+	parameters: rawReviewSchema(REAL_GENTLE_REVIEW_SCHEMAS[name]),
+}));
+const reviewScopeTool: Tool = {
+	name: "gentle_review_scope",
+	description: "Reviewer-subagent internal scope tool",
+	parameters: Type.Object({ manifest: Type.String(), sha256: Type.String() }),
+};
+const REVIEW_SCOPE_OMISSION = {
+	name: "gentle_review_scope",
+	reason: "privileged host review tool excluded from MCP",
+};
+
 describe("PiMcpBridge", () => {
 	it("authenticates, lists namespaced tools, and revalidates arguments", async () => {
 		const onCall = vi.fn(async ({ arguments: args }) => ({
@@ -58,6 +170,33 @@ describe("PiMcpBridge", () => {
 				body: "{}",
 			});
 			expect(unauthorized.status).toBe(401);
+		} finally {
+			await client.close();
+			await bridge.close();
+		}
+	});
+
+	it("passes the MCP request abort signal into onCall", async () => {
+		const received: Array<AbortSignal | undefined> = [];
+		const bridge = new PiMcpBridge({
+			tools,
+			onCall: async (invocation: PiToolInvocation, signal?: AbortSignal) => {
+				received.push(signal);
+				return { content: [{ type: "text", text: String(invocation.arguments.text) }] };
+			},
+		});
+		const descriptor = await bridge.start();
+		if (!descriptor || !("url" in descriptor)) throw new Error("bridge did not start");
+		const headers = Object.fromEntries(descriptor.headers.map((header) => [header.name, header.value]));
+		const client = new Client({ name: "signal-test", version: "1" }, { capabilities: {} });
+		const transport = new StreamableHTTPClientTransport(new URL(descriptor.url), { requestInit: { headers } });
+		try {
+			await client.connect(transport as Parameters<typeof client.connect>[0]);
+			const result = await client.callTool({ name: "pi_echo", arguments: { text: "signal" } });
+			expect(result.content).toEqual([{ type: "text", text: "signal" }]);
+			expect(received).toHaveLength(1);
+			expect(received[0]).toBeInstanceOf(AbortSignal);
+			expect(received[0]?.aborted).toBe(false);
 		} finally {
 			await client.close();
 			await bridge.close();
@@ -342,19 +481,25 @@ describe("Pi bash timeout bounds", () => {
 	});
 });
 
-it("hides host review tools and dispatches only background subagent runs", async () => {
-	const names = ["gentle_review", "gentle_review_run", "gentle_review_scope", "gentle_review_capture", "gentle_review_capture_group"];
+it("exposes native review tools, keeps gentle_review_scope omitted, and dispatches only background subagent runs", async () => {
 	const onCall = vi.fn(async (_call: PiToolInvocation) => ({ content: [] }));
-	const bridge = new PiMcpBridge({ onCall, tools: [...names, "subagent_run"].map((name) => ({
-		name, description: name, parameters: Type.Object({ mode: Type.Optional(Type.String()) }, { additionalProperties: false }),
-	})) });
+	const bridge = new PiMcpBridge({ onCall, tools: [...reviewTools, reviewScopeTool, {
+		name: "subagent_run", description: "subagent_run", parameters: Type.Object({ mode: Type.Optional(Type.String()) }, { additionalProperties: false }),
+	}] });
+	expect(bridge.omissions).toEqual([REVIEW_SCOPE_OMISSION]);
 	const descriptor = await bridge.start();
 	if (!descriptor || !("url" in descriptor)) throw new Error("missing descriptor");
 	const client = new Client({ name: "guard", version: "1" }, { capabilities: {} });
 	try {
 		const headers = Object.fromEntries(descriptor.headers.map(({ name, value }) => [name, value]));
 		await client.connect(new StreamableHTTPClientTransport(new URL(descriptor.url), { requestInit: { headers } }));
-		expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["pi_subagent_run"]);
+		expect((await client.listTools()).tools.map((t) => t.name)).toEqual([
+			"pi_gentle_review",
+			"pi_gentle_review_capture",
+			"pi_gentle_review_capture_group",
+			"pi_gentle_review_run",
+			"pi_subagent_run",
+		]);
 		const name = "pi_subagent_run";
 		for (const mode of ["task", "foreground", "sync"]) {
 			const rejected = await client.callTool({ name, arguments: { mode } });
@@ -375,18 +520,178 @@ it("hides host review tools and dispatches only background subagent runs", async
 	}
 });
 
+describe("native RDD gentle review tools over eager pi-bridge", () => {
+	async function connect(descriptor: { url: string; headers: Array<{ name: string; value: string }> }, label: string) {
+		const client = new Client({ name: label, version: "1" }, { capabilities: {} });
+		const headers = Object.fromEntries(descriptor.headers.map(({ name, value }) => [name, value]));
+		await client.connect(new StreamableHTTPClientTransport(new URL(descriptor.url), { requestInit: { headers } }) as Parameters<typeof client.connect>[0]);
+		return client;
+	}
+
+	it("projects all four real Gentle Shell review schemas without omission", () => {
+		expect(planToolProjection([...reviewTools, reviewScopeTool])).toEqual([REVIEW_SCOPE_OMISSION]);
+		for (const tool of reviewTools) {
+			expect("reason" in projectToolSchema(tool.parameters)).toBe(false);
+		}
+	});
+
+	it("exposes and dispatches all four review tools with validated arguments in normal mode", async () => {
+		const onCall = vi.fn(async (invocation: PiToolInvocation) => ({
+			content: [{ type: "text" as const, text: `called:${invocation.name}` }],
+		}));
+		const bridge = new PiMcpBridge({ tools: [...reviewTools, reviewScopeTool], onCall });
+		expect(bridge.omissions).toEqual([REVIEW_SCOPE_OMISSION]);
+		const servers = await bridge.startAll();
+		expect(servers.map((server) => server.name)).toEqual(["pi-bridge"]);
+		const server = servers[0]!;
+		if (!("url" in server)) throw new Error("missing pi-bridge descriptor");
+		expect(new URL(server.url).pathname).toBe("/mcp");
+		const client = await connect(server, "review-tools-normal");
+		try {
+			const catalog = await client.listTools();
+			expect(catalog.tools.map((tool) => tool.name)).toEqual([
+				"pi_gentle_review",
+				"pi_gentle_review_capture",
+				"pi_gentle_review_capture_group",
+				"pi_gentle_review_run",
+			]);
+			const validCalls: Array<[string, string, Record<string, unknown>]> = [
+				["pi_gentle_review", "gentle_review", { operation: "inspect", workspaceRoot: "/tmp/repo" }],
+				["pi_gentle_review_capture", "gentle_review_capture", { lineageId: "lin-1", collectBinding: '{"slot":1}', reviewerRunAcknowledged: true, correctionLines: 2 }],
+				["pi_gentle_review_capture_group", "gentle_review_capture_group", { lineageId: "lin-1", collectBindings: ['{"slot":1}', { slot: 2 }] }],
+				["pi_gentle_review_run", "gentle_review_run", { lineageId: "lin-1", lenses: ["risk", "reliability"], lensesReason: "changed review routing", escalate: { item: 2, reason: "touches auth" } }],
+			];
+			for (const [mcpName, piName, args] of validCalls) {
+				const result = await client.callTool({ name: mcpName, arguments: args });
+				expect(result.isError).toBeFalsy();
+				expect(result.content).toEqual([{ type: "text", text: `called:${piName}` }]);
+			}
+			expect(onCall.mock.calls.map(([invocation]) => [invocation.name, invocation.arguments])).toEqual(
+				validCalls.map(([, piName, args]) => [piName, args]),
+			);
+			onCall.mockClear();
+			const invalidCalls: Array<[string, Record<string, unknown>]> = [
+				["pi_gentle_review", {}],
+				["pi_gentle_review_capture", { lineageId: "", collectBinding: "{}" }],
+				["pi_gentle_review_capture_group", { lineageId: "lin-1", collectBindings: [] }],
+				["pi_gentle_review_run", { committedOnly: false }],
+				["pi_gentle_review_run", { lenses: ["risk", "risk", "risk", "risk", "risk"] }],
+				["pi_gentle_review_run", { escalate: { item: 7, reason: "out of range" } }],
+			];
+			for (const [mcpName, args] of invalidCalls) {
+				const result = await client.callTool({ name: mcpName, arguments: args });
+				expect(result).toMatchObject({ isError: true });
+			}
+			expect(onCall).not.toHaveBeenCalled();
+			const scope = await client.callTool({ name: "pi_gentle_review_scope", arguments: {} });
+			expect(scope).toMatchObject({
+				isError: true,
+				content: [{ text: expect.stringContaining("Unknown or inactive Pi tool") }],
+			});
+		} finally {
+			await client.close();
+			await bridge.close();
+		}
+	});
+
+	it("exposes and dispatches all four review tools eagerly in restricted full-delegation mode", async () => {
+		const mutatingTools: Tool[] = ["write", "edit", "bash", "bash_background", "powershell", "codemode"].map((name) => ({
+			name, description: `mutating ${name}`, parameters: Type.Object({}),
+		}));
+		const lazyTool: Tool = { name: "echo", description: "lazy non-core tool", parameters: Type.Object({ value: Type.Optional(Type.String()) }) };
+		const onCall = vi.fn(async (invocation: PiToolInvocation) => ({
+			content: [{ type: "text" as const, text: `called:${invocation.name}` }],
+		}));
+		const bridge = new PiMcpBridge({ tools: [...reviewTools, reviewScopeTool, ...mutatingTools, lazyTool], onCall, restricted: true });
+		expect(bridge.omissions).toEqual([
+			REVIEW_SCOPE_OMISSION,
+			...mutatingTools.map((tool) => ({ name: tool.name, reason: "mutating tool excluded in full-delegation mode" })),
+		]);
+		const servers = await bridge.startAll();
+		expect(servers.map((server) => server.name)).toEqual(["pi-bridge", "pi-ext"]);
+		const eagerServer = servers.find((server) => server.name === "pi-bridge")!;
+		const extraServer = servers.find((server) => server.name === "pi-ext")!;
+		if (!("url" in eagerServer) || !("url" in extraServer)) throw new Error("missing descriptors");
+		expect(new URL(eagerServer.url).pathname).toBe("/mcp");
+		const eagerClient = await connect(eagerServer, "review-tools-restricted-eager");
+		const extraClient = await connect(extraServer, "review-tools-restricted-extra");
+		try {
+			expect((await eagerClient.listTools()).tools.map((tool) => tool.name)).toEqual([
+				"pi_gentle_review",
+				"pi_gentle_review_capture",
+				"pi_gentle_review_capture_group",
+				"pi_gentle_review_run",
+			]);
+			expect((await extraClient.listTools()).tools.map((tool) => tool.name)).toEqual(["pi_echo"]);
+			const validCalls: Array<[string, string, Record<string, unknown>]> = [
+				["pi_gentle_review", "gentle_review", { operation: "inspect" }],
+				["pi_gentle_review_capture", "gentle_review_capture", { lineageId: "lin-1", collectBinding: { slot: 1 } }],
+				["pi_gentle_review_capture_group", "gentle_review_capture_group", { lineageId: "lin-1", collectBindings: [{ slot: 1 }] }],
+				["pi_gentle_review_run", "gentle_review_run", { lineageId: "lin-1", lenses: ["resilience"], lensesReason: "resume review" }],
+			];
+			for (const [mcpName, piName, args] of validCalls) {
+				const result = await eagerClient.callTool({ name: mcpName, arguments: args });
+				expect(result.isError).toBeFalsy();
+				expect(result.content).toEqual([{ type: "text", text: `called:${piName}` }]);
+			}
+			expect(onCall.mock.calls.map(([invocation]) => [invocation.name, invocation.arguments])).toEqual(
+				validCalls.map(([, piName, args]) => [piName, args]),
+			);
+			for (const name of ["pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_powershell", "pi_codemode"]) {
+				for (const client of [eagerClient, extraClient]) {
+					const result = await client.callTool({ name, arguments: {} });
+					expect(result).toMatchObject({
+						isError: true,
+						content: [{ text: expect.stringContaining("Unknown or inactive Pi tool") }],
+					});
+				}
+			}
+		} finally {
+			await eagerClient.close();
+			await extraClient.close();
+			await bridge.close();
+		}
+	});
+
+	it("packs review tools at tier 1 ahead of lower-priority overflow tools even when overflow is registered first", async () => {
+		const overflowTools: Tool[] = Array.from({ length: 30 }, (_, index) => ({
+			name: `mcp__chrome_devtools__heavy_${index}`,
+			description: `heavy ${index} ${"h".repeat(2_400)}`,
+			parameters: Type.Object({ value: Type.Optional(Type.String()) }),
+		}));
+		const onCall = vi.fn(async () => ({ content: [] }));
+		const bridge = new PiMcpBridge({ tools: [...overflowTools, ...reviewTools, reviewScopeTool], onCall });
+		const servers = await bridge.startAll();
+		expect(servers.map((server) => server.name)).toEqual(["pi-bridge", "pi-ext"]);
+		const eagerServer = servers.find((server) => server.name === "pi-bridge")!;
+		if (!("url" in eagerServer)) throw new Error("missing pi-bridge descriptor");
+		const eagerClient = await connect(eagerServer, "review-priority-eager");
+		try {
+			const catalog = await eagerClient.listTools();
+			const eagerNames = catalog.tools.map((tool) => tool.name);
+			expect(eagerNames.slice(0, REVIEW_TOOL_NAMES.length)).toEqual(REVIEW_TOOL_NAMES.map((name) => `pi_${name}`));
+			const firstHeavy = eagerNames.findIndex((name) => name.startsWith("pi_mcp__chrome_devtools__heavy_"));
+			expect(firstHeavy === -1 || firstHeavy >= REVIEW_TOOL_NAMES.length).toBe(true);
+			expect(Buffer.byteLength(JSON.stringify(catalog), "utf8")).toBeLessThanOrEqual(EAGER_BRIDGE_BUDGET_BYTES);
+		} finally {
+			await eagerClient.close();
+			await bridge.close();
+		}
+	});
+});
+
 describe("mutating Pi tool exclusion in full-delegation mode", () => {
-	const toolset: Tool[] = ["read", "find", "grep", "ls", "write", "edit", "bash", "bash_background", "codemode", "subagent_run"].map((name) => ({
+	const toolset: Tool[] = ["read", "find", "grep", "ls", "write", "edit", "bash", "bash_background", "powershell", "codemode", "subagent_run"].map((name) => ({
 		name,
 		description: `Tool ${name}`,
 		parameters: Type.Object({}),
 	}));
-	const mutatingOmissions = ["write", "edit", "bash", "bash_background", "codemode"].map((name) => ({
+	const mutatingOmissions = ["write", "edit", "bash", "bash_background", "powershell", "codemode"].map((name) => ({
 		name,
 		reason: "mutating tool excluded in full-delegation mode",
 	}));
 
-	it("omits write, edit, bash, bash_background, and codemode when restricted while keeping read-only and subagent tools", async () => {
+	it("omits write, edit, bash, bash_background, powershell, and codemode when restricted while keeping read-only and subagent tools", async () => {
 		expect(planToolProjection(toolset, true)).toEqual(mutatingOmissions);
 		const onCall = vi.fn(async (_call: PiToolInvocation) => ({ content: [{ type: "text" as const, text: "ok" }] }));
 		const bridge = new PiMcpBridge({ tools: toolset, onCall, restricted: true });
@@ -406,7 +711,7 @@ describe("mutating Pi tool exclusion in full-delegation mode", () => {
 				"pi_ls",
 				"pi_subagent_run",
 			]);
-			for (const name of ["pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_codemode"]) {
+			for (const name of ["pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_powershell", "pi_codemode"]) {
 				const result = await client.callTool({ name, arguments: {} });
 				expect(result).toMatchObject({
 					isError: true,
@@ -420,8 +725,8 @@ describe("mutating Pi tool exclusion in full-delegation mode", () => {
 		}
 	});
 
-	it("keeps write, edit, bash, bash_background, and codemode off both pi-bridge and pi-ext while extra read-only tools land on pi-ext", async () => {
-		const mixedTools: Tool[] = ["read", "write", "edit", "bash", "bash_background", "codemode", "fetch_content", "get_search_content"].map((name) => ({
+	it("keeps write, edit, bash, bash_background, powershell, and codemode off both pi-bridge and pi-ext while extra read-only tools land on pi-ext", async () => {
+		const mixedTools: Tool[] = ["read", "write", "edit", "bash", "bash_background", "powershell", "codemode", "fetch_content", "get_search_content"].map((name) => ({
 			name,
 			description: `Tool ${name}`,
 			parameters: Type.Object({}),
@@ -451,7 +756,7 @@ describe("mutating Pi tool exclusion in full-delegation mode", () => {
 				"pi_get_search_content",
 			]);
 			for (const client of [eagerClient, extraClient]) {
-				for (const name of ["pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_codemode"]) {
+				for (const name of ["pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_powershell", "pi_codemode"]) {
 					const result = await client.callTool({ name, arguments: {} });
 					expect(result).toMatchObject({
 						isError: true,
@@ -467,14 +772,14 @@ describe("mutating Pi tool exclusion in full-delegation mode", () => {
 		}
 	});
 
-	it("keeps write, edit, bash, bash_background, and codemode exposed when not restricted", async () => {
+	it("keeps write, edit, bash, bash_background, powershell, and codemode exposed when not restricted", async () => {
 		expect(planToolProjection(toolset, false)).toEqual([]);
 		expect(planToolProjection(toolset)).toEqual([]);
 		const onCall = vi.fn(async (_call: PiToolInvocation) => ({ content: [{ type: "text" as const, text: "ok" }] }));
 		const bridge = new PiMcpBridge({ tools: toolset, onCall });
 		expect(bridge.omissions).toEqual([]);
 		const summary = bridge.toolParameterSummary();
-		for (const exposed of ["pi_read", "pi_find", "pi_grep", "pi_ls", "pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_codemode", "pi_subagent_run"]) {
+		for (const exposed of ["pi_read", "pi_find", "pi_grep", "pi_ls", "pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_powershell", "pi_codemode", "pi_subagent_run"]) {
 			expect(summary).toContain(`- ${exposed}:`);
 		}
 	});

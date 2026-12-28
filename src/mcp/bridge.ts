@@ -56,25 +56,31 @@ export interface PiToolInvocation {
 
 export interface PiMcpBridgeOptions {
 	tools: readonly Tool[];
-	onCall: (invocation: PiToolInvocation) => Promise<CallToolResult>;
+	onCall: (invocation: PiToolInvocation, signal?: AbortSignal) => Promise<CallToolResult>;
 	progressKeepaliveMs?: number;
 	/** Whether Pi's own implementation backs this tool name. Only Pi's built-in bash gets the timeout cap. */
 	isBuiltinTool?: (name: string) => boolean;
-	/** Excludes mutating Pi tools (write, edit, bash, bash_background, codemode) from the bridge in full-delegation mode. */
+	/** Excludes mutating Pi tools (write, edit, bash, bash_background, powershell, codemode) from the bridge in full-delegation mode. */
 	restricted?: boolean;
 }
 
-const MUTATING_PI_TOOLS = new Set(["write", "edit", "bash", "bash_background", "codemode"]);
+const MUTATING_PI_TOOLS = new Set(["write", "edit", "bash", "bash_background", "powershell", "codemode"]);
+const INSPECTION_PI_TOOLS = new Set(["read", "ls", "grep", "find"]);
 const SAFE_CORE_PI_TOOLS = new Set([
-	"read",
-	"ls",
-	"grep",
-	"find",
+	...INSPECTION_PI_TOOLS,
 	"todo",
 	"ask_user_choice",
 	"ask_user_question",
 	"gentle_odd_phase",
+	"gentle_review",
+	"gentle_review_capture",
+	"gentle_review_capture_group",
+	"gentle_review_run",
 ]);
+// Priority 1 is derived from the safe-core set so newly added safe tools do not need a second list.
+const PRIORITY_1_PI_TOOLS = new Set(
+	[...SAFE_CORE_PI_TOOLS].filter((name) => !INSPECTION_PI_TOOLS.has(name)),
+);
 
 function isSafeCoreTool(piName: string): boolean {
 	return SAFE_CORE_PI_TOOLS.has(piName) ||
@@ -85,8 +91,8 @@ function isSafeCoreTool(piName: string): boolean {
 
 function toolPriority(piName: string): number {
 	if (piName.startsWith("subagent_")) return 0;
-	if (piName === "todo" || piName === "ask_user_choice" || piName === "ask_user_question" || piName === "gentle_odd_phase") return 1;
-	if (["read", "ls", "grep", "find", "write", "edit", "bash", "bash_background", "codemode"].includes(piName)) return 2;
+	if (PRIORITY_1_PI_TOOLS.has(piName)) return 1;
+	if (INSPECTION_PI_TOOLS.has(piName) || MUTATING_PI_TOOLS.has(piName)) return 2;
 	if (piName.startsWith("mcp__codegraph__")) return 3;
 	if (piName.startsWith("mem_")) return 4;
 	if (!piName.startsWith("mcp__")) return 5;
@@ -369,13 +375,13 @@ export class PiMcpBridge {
 				const oversizedTimeout = isBuiltinBash && typeof requested === "number" &&
 					requested > BASH_TIMEOUT_CAP_SECONDS && requested <= PI_BASH_MAX_TIMEOUT_SECONDS;
 				if (!omittedTimeout && !oversizedTimeout) {
-					return await this.options.onCall({ id: crypto.randomUUID(), name: tool.piName, arguments: args });
+					return await this.options.onCall({ id: crypto.randomUUID(), name: tool.piName, arguments: args }, extra.signal);
 				}
 				const result = await this.options.onCall({
 					id: crypto.randomUUID(),
 					name: tool.piName,
 					arguments: { ...args, timeout: BASH_TIMEOUT_CAP_SECONDS },
-				});
+				}, extra.signal);
 				if (oversizedTimeout) {
 					const note = `Bridge note: timeout ${requested} s lowered to ${BASH_TIMEOUT_CAP_SECONDS} s, because Antigravity ends a tool call after 180 s. Run longer work in the background with a log file and read it back.`;
 					return { ...result, content: [{ type: "text", text: note }, ...result.content] };
@@ -414,7 +420,7 @@ function projectTools(tools: readonly Tool[], omissions: ToolOmission[], restric
 			omissions.push({ name: tool.name, reason: "mutating tool excluded in full-delegation mode" });
 			continue;
 		}
-		if (/^gentle_review(?:_run|_scope|_capture|_capture_group)?$/.test(tool.name)) {
+		if (tool.name === "gentle_review_scope") {
 			omissions.push({ name: tool.name, reason: "privileged host review tool excluded from MCP" });
 			continue;
 		}

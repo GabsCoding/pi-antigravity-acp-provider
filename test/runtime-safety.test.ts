@@ -787,6 +787,40 @@ describe("abort cleanup", () => {
 		expect((await runtime.snapshot()).processes[0]?.waitingForTools).toBe(0);
 	});
 
+	it("releases a pending Pi tool and its prompt watchdog hold when the MCP request signal aborts", async () => {
+		const { runtime } = setup();
+		const internals = runtime as unknown as {
+			requestPiTool(binding: unknown, invocation: unknown, signal?: AbortSignal): Promise<{ isError?: boolean; content?: Array<{ text?: string }> }>;
+		};
+		const release = vi.fn();
+		const pendingTools = new Map<string, unknown>();
+		const binding = {
+			session: { sessionId: "unit" },
+			connection: { holdPromptWatchdog: () => release },
+			writer: { finished: false, toolCall: vi.fn(), done: vi.fn() },
+			permission: undefined,
+			pendingTools,
+			abortRequested: false,
+			toolBatchTimer: undefined,
+		};
+		const controller = new AbortController();
+		const pending = internals.requestPiTool(binding, { id: "abort-one", name: "echo", arguments: {} }, controller.signal);
+		expect(pendingTools.size).toBe(1);
+		controller.abort();
+		const result = await Promise.race([
+			pending,
+			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("pending tool was not resolved on abort")), 1_000)),
+		]);
+		expect(result).toMatchObject({ isError: true });
+		expect(result.content?.[0]?.text).toContain("aborted");
+		expect(release).toHaveBeenCalledTimes(1);
+		expect(pendingTools.size).toBe(0);
+
+		expect(await internals.requestPiTool(binding, { id: "abort-two", name: "echo", arguments: {} }, AbortSignal.abort())).toMatchObject({ isError: true });
+		expect(release).toHaveBeenCalledTimes(1);
+		expect(pendingTools.size).toBe(0);
+	});
+
 	it("releases partially parked calls and rejects new calls after abort", async () => {
 		const { runtime } = setup();
 		const internals = runtime as unknown as { requestPiTool(binding: unknown, invocation: unknown): Promise<{ isError?: boolean }> };
@@ -2099,12 +2133,12 @@ it("preserves the saved cursor when a second parked call replaces a deferred not
 });
 
 describe("full-delegation bridge restriction", () => {
-	const bridgeTools: Tool[] = ["read", "echo", "write", "edit", "bash", "bash_background", "codemode", "subagent_run"].map((name) => ({
+	const bridgeTools: Tool[] = ["read", "echo", "write", "edit", "bash", "bash_background", "powershell", "codemode", "subagent_run"].map((name) => ({
 		name,
 		description: `Tool ${name}`,
 		parameters: Type.Object({}),
 	}));
-	const mutatingOmissions = ["write", "edit", "bash", "bash_background", "codemode"].map((name) => ({
+	const mutatingOmissions = ["write", "edit", "bash", "bash_background", "powershell", "codemode"].map((name) => ({
 		name,
 		reason: "mutating tool excluded in full-delegation mode",
 	}));
@@ -2171,26 +2205,130 @@ describe("full-delegation bridge restriction", () => {
 	] as const)("keeps mutating Pi tools exposed for %s", async (_label, mode, child) => {
 		const { catalog, extraCatalog, serverNames, eagerMcpServers, omitted } = await startBridge(mode, child);
 		expect(omitted).toEqual([]);
-		expect(catalog).toEqual(["pi_read", "pi_echo", "pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_codemode", "pi_subagent_run"]);
+		expect(catalog).toEqual(["pi_read", "pi_echo", "pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_powershell", "pi_codemode", "pi_subagent_run"]);
 		expect(extraCatalog).toEqual([]);
 		expect(serverNames).toEqual(["pi-bridge"]);
 		expect(eagerMcpServers).toEqual(["pi-bridge"]);
 	});
 });
 
-describe("live orchestrator auto profile switching", () => {
-	const fullMarker = "You are a COORDINATOR in full delegation mode:";
-	const organicMarker = "You are a COORDINATOR who executes understood work inline.";
-	const bridgeTools: Tool[] = ["read", "echo", "write", "edit", "bash", "bash_background", "codemode", "subagent_run"].map((name) => ({
+describe("standalone full-delegation isolation", () => {
+	const bridgeTools: Tool[] = ["read", "echo", "write", "edit", "bash", "bash_background", "powershell", "codemode", "subagent_run"].map((name) => ({
 		name,
 		description: `Tool ${name}`,
 		parameters: Type.Object({}),
 	}));
-	const mutatingOmissions = ["write", "edit", "bash", "bash_background", "codemode"].map((name) => ({
+	const mutatingOmissions = ["write", "edit", "bash", "bash_background", "powershell", "codemode"].map((name) => ({
 		name,
 		reason: "mutating tool excluded in full-delegation mode",
 	}));
-	const allBridgeTools = ["pi_read", "pi_echo", "pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_codemode", "pi_subagent_run"];
+	const fullMarker = "You are a COORDINATOR in full delegation mode:";
+	const organicMarker = "You are a COORDINATOR who executes understood work inline.";
+
+	afterEach(() => { vi.unstubAllEnvs(); });
+
+	function isolateStandalone(root: string) {
+		vi.stubEnv("HOME", root);
+		vi.stubEnv("PI_CODING_AGENT_DIR", path.join(root, "pi"));
+		vi.stubEnv("GENTLE_PI_CONFIG_HOME", path.join(root, "gentle-ai"));
+		vi.stubEnv("GENTLE_SHELL_CONFIG_HOME", path.join(root, "gentle-shell"));
+		vi.stubEnv("AGY_ACP_CLI", undefined);
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+		vi.stubEnv("AGY_ACP_APP_DATA_DIR", undefined);
+	}
+
+	type McpServerDescriptor = { type: string; name: string; url: string; headers: Array<{ name: string; value: string }> };
+	async function listCatalog(mcpServers: McpServerDescriptor[], name: string): Promise<string[]> {
+		const server = mcpServers.find((candidate) => candidate.name === name && candidate.type === "http");
+		if (!server) throw new Error(`missing ${name} server`);
+		const client = new Client({ name: `standalone-${name}-test`, version: "1" }, { capabilities: {} });
+		const headers = Object.fromEntries(server.headers.map(({ name: headerName, value }) => [headerName, value]));
+		const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } });
+		try {
+			await client.connect(transport as Parameters<typeof client.connect>[0]);
+			return (await client.listTools()).tools.map((tool) => tool.name);
+		} finally {
+			await client.close();
+		}
+	}
+	function sessionServers(entries: ReturnType<typeof setup>["entries"]): McpServerDescriptor[] {
+		const sessionNew = entries().find((entry) => entry.method === "session/new") as unknown as { params?: { mcpServers?: McpServerDescriptor[] } };
+		return sessionNew?.params?.mcpServers ?? [];
+	}
+
+	it("enforces restricted bridge and default permissions on standalone from config with yolo configured", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "acp-standalone-full-")));
+		roots.push(root);
+		isolateStandalone(root);
+		saveOrchestratorMode("full-delegation");
+		savePermissionMode("yolo");
+		const { runtime, entries, connections } = setup("modern-meta", "yolo");
+		const first = await drain(runtime.stream(model, { tools: bridgeTools, messages: [user("hello")] }, { sessionId: "standalone-full", apiKey: "test-key" }));
+		expect(first.stopReason).toBe("stop");
+		const snapshot = await runtime.snapshot();
+		expect(snapshot.permissionMode).toBe("default");
+		expect(runtime.getPermissionMode()).toBe("default");
+		expect(snapshot.processes[0]).toMatchObject({ confirmedPermissionMode: "default", omittedTools: mutatingOmissions });
+		const servers = sessionServers(entries);
+		expect(servers.map((server) => server.name)).toEqual(["pi-bridge", "pi-ext"]);
+		expect(await listCatalog(servers, "pi-bridge")).toEqual(["pi_read", "pi_subagent_run"]);
+		expect(await listCatalog(servers, "pi-ext")).toEqual(["pi_echo"]);
+
+		await runtime.setPermissionMode("yolo");
+		const afterModeChange = await runtime.snapshot();
+		expect(afterModeChange.permissionMode).toBe("default");
+		expect(afterModeChange.processes[0]).toMatchObject({ confirmedPermissionMode: "default" });
+		expect(connections).toHaveLength(1);
+	});
+
+	it("isolates full-delegation and organic standalone bindings from trusted instructions", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "acp-standalone-auto-")));
+		roots.push(root);
+		isolateStandalone(root);
+		saveOrchestratorMode("auto");
+		const { runtime, connections } = setup("modern-meta", "yolo");
+		const sessionId = "standalone-auto";
+		const messages: Context["messages"] = [user("hello")];
+		const send = async (systemPrompt: string) => {
+			const reply = await drain(runtime.stream(model, { systemPrompt, tools: bridgeTools, messages: [...messages] }, { sessionId, apiKey: "test-key" }));
+			expect(reply.stopReason).toBe("stop");
+			messages.push(reply, user(`next ${messages.length}`, messages.length + 1));
+			return reply;
+		};
+
+		await send(fullMarker);
+		expect(connections).toHaveLength(1);
+		expect((await runtime.snapshot()).processes[0]).toMatchObject({ confirmedPermissionMode: "default", omittedTools: mutatingOmissions });
+		expect(runtime.getPermissionMode()).toBe("default");
+
+		await send(organicMarker);
+		expect(connections).toHaveLength(2);
+		expect(connections[0]?.process.alive).toBe(false);
+		expect((await runtime.snapshot()).processes[0]).toMatchObject({ confirmedPermissionMode: "yolo", omittedTools: [] });
+		expect(runtime.getPermissionMode()).toBe("yolo");
+
+		await send(fullMarker);
+		expect(connections).toHaveLength(3);
+		expect((await runtime.snapshot()).processes[0]).toMatchObject({ confirmedPermissionMode: "default", omittedTools: mutatingOmissions });
+	});
+});
+
+describe("live orchestrator auto profile switching", () => {
+	const fullMarker = "You are a COORDINATOR in full delegation mode:";
+	const organicMarker = "You are a COORDINATOR who executes understood work inline.";
+	const bridgeTools: Tool[] = ["read", "echo", "write", "edit", "bash", "bash_background", "powershell", "codemode", "subagent_run"].map((name) => ({
+		name,
+		description: `Tool ${name}`,
+		parameters: Type.Object({}),
+	}));
+	const mutatingOmissions = ["write", "edit", "bash", "bash_background", "powershell", "codemode"].map((name) => ({
+		name,
+		reason: "mutating tool excluded in full-delegation mode",
+	}));
+	const allBridgeTools = ["pi_read", "pi_echo", "pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_powershell", "pi_codemode", "pi_subagent_run"];
 
 	afterEach(() => { vi.unstubAllEnvs(); });
 

@@ -265,9 +265,23 @@ export class AntigravityRuntime {
 		return this.nativeCliPath !== undefined;
 	}
 
-	private resolveProfile(context?: Context): NativeProfile | undefined {
-		if (this.nativeCliPath === undefined) return undefined;
-		return nativeProfile(resolveConfigPath(), context ? trustedInstructions(context) : undefined);
+	private resolveProfile(context?: Context): NativeProfile {
+		const profile = nativeProfile(resolveConfigPath(), context ? trustedInstructions(context) : undefined);
+		if (this.nativeCliPath !== undefined) return profile;
+		// Standalone runtime has no native CLI directory/provisioning flags; enforce only its policy fields.
+		return {
+			mode: profile.mode,
+			restricted: profile.restricted,
+			forbidSkipPermissions: profile.forbidSkipPermissions,
+			dir: undefined,
+			appDataDir: "",
+			provision: false,
+		};
+	}
+
+	private profileKey(profile: NativeProfile | undefined): string | undefined {
+		if (this.nativeCliPath !== undefined) return nativeProfileKey(profile);
+		return profile && (profile.restricted || profile.forbidSkipPermissions) ? nativeProfileKey(profile) : undefined;
 	}
 
 	private trackSessionProfile(key: string, profile: NativeProfile | undefined): void {
@@ -286,7 +300,7 @@ export class AntigravityRuntime {
 	}
 
 	private reportedPermissionMode(): PermissionMode {
-		if (this.resolveProfile()?.forbidSkipPermissions) return "default";
+		if (this.resolveProfile().forbidSkipPermissions) return "default";
 		for (const binding of this.resolvedBindings) {
 			if (binding.profile?.forbidSkipPermissions === true) return "default";
 		}
@@ -298,7 +312,7 @@ export class AntigravityRuntime {
 
 	nativeCliCommand(): string | undefined {
 		if (this.nativeCliPath === undefined) return undefined;
-		const profile = this.resolveProfile() ?? nativeProfile();
+		const profile = this.resolveProfile();
 		return resolveNativeAgy(this.nativeCliPath, this.permissionMode, { ...profile, provision: false }).command;
 	}
 
@@ -753,7 +767,7 @@ export class AntigravityRuntime {
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const activeProfile = this.resolveProfile(context);
-			const activeProfileKey = nativeProfileKey(activeProfile);
+			const activeProfileKey = this.profileKey(activeProfile);
 			let effectiveMode = this.effectivePermissionMode(activeProfile);
 			// Check before continuation early returns as well as before fresh prompts.
 			if (binding.mode !== effectiveMode || binding.profileKey !== activeProfileKey ||
@@ -873,7 +887,7 @@ export class AntigravityRuntime {
 				effectiveMode = this.effectivePermissionMode(activeProfile);
 				if (
 					binding.needsReconstruction || binding.mode !== effectiveMode ||
-					binding.profileKey !== nativeProfileKey(activeProfile) ||
+					binding.profileKey !== this.profileKey(activeProfile) ||
 					this.confirmedMode(binding) !== effectiveMode ||
 					binding.toolFingerprint !== piToolFingerprint(tools, activeProfile?.restricted === true) ||
 					context.messages.length < binding.messageCount ||
@@ -932,7 +946,7 @@ export class AntigravityRuntime {
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				const promptProfile = this.resolveProfile(context);
 				effectiveMode = this.effectivePermissionMode(promptProfile);
-				if (binding.mode !== effectiveMode || binding.profileKey !== nativeProfileKey(promptProfile) ||
+				if (binding.mode !== effectiveMode || binding.profileKey !== this.profileKey(promptProfile) ||
 					this.confirmedMode(binding) !== effectiveMode) {
 					await this.invalidateBinding(binding);
 					throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
@@ -1187,11 +1201,11 @@ export class AntigravityRuntime {
 		signal?: AbortSignal,
 	): Promise<Binding> {
 		const profile = this.resolveProfile(context);
-		const profileKey = nativeProfileKey(profile);
+		const profileKey = this.profileKey(profile);
 		const epoch = this.bindingEpoch;
 		const sessionEpoch = this.sessionEpoch(key);
 		this.trackSessionProfile(key, profile);
-		const credentialId = profile
+		const credentialId = this.usesNativeCli
 			? "native:" + createHash("sha256").update(JSON.stringify([this.nativeCliPath, profile, process.env.GEMINI_HOME])).digest("hex")
 			: credentialIdentity(apiKey);
 		for (;;) {
@@ -1271,7 +1285,7 @@ export class AntigravityRuntime {
 				bridge = new PiMcpBridge({
 					tools,
 					restricted,
-					onCall: (invocation) => this.requestPiTool(binding, invocation),
+					onCall: (invocation, signal) => this.requestPiTool(binding, invocation, signal),
 					isBuiltinTool: (name) => piSessionId !== undefined && this.sessionBuiltinTools.get(piSessionId)?.(name) === true,
 				});
 				mcpServers = await bridge.startAll();
@@ -1322,7 +1336,7 @@ export class AntigravityRuntime {
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const setupProfile = this.resolveProfile(context);
 			if (mode !== this.effectivePermissionMode(setupProfile) ||
-				nativeProfileKey(profile) !== nativeProfileKey(setupProfile)) {
+				this.profileKey(profile) !== this.profileKey(setupProfile)) {
 				throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
 			}
 			if (profile?.provision && policyEpoch !== this.provisionedPolicyEpoch) {
@@ -1334,7 +1348,7 @@ export class AntigravityRuntime {
 				instanceId: crypto.randomUUID(),
 				credentialId,
 				profile,
-				profileKey: nativeProfileKey(profile),
+				profileKey: this.profileKey(profile),
 				cwd,
 				connection,
 				initialize,
@@ -1477,7 +1491,13 @@ export class AntigravityRuntime {
 	private requestPiTool(
 		binding: Binding | undefined,
 		invocation: PiToolInvocation,
+		signal?: AbortSignal,
 	): Promise<CallToolResult> {
+		const aborted = (): CallToolResult => ({
+			content: [{ type: "text", text: "Pi tool call was aborted before Pi returned a result" }],
+			isError: true,
+		});
+		if (signal?.aborted) return Promise.resolve(aborted());
 		if (binding?.stagingChunk) {
 			return Promise.resolve({
 				content: [{ type: "text", text: "Antigravity requested a Pi tool during long-prompt staging; tools are unavailable until the final chunk. Wait for the final chunk." }],
@@ -1493,10 +1513,20 @@ export class AntigravityRuntime {
 		}
 		return new Promise<CallToolResult>((resolve) => {
 			let release: (() => void) | undefined;
+			let settled = false;
+			const finish = (result: CallToolResult) => {
+				if (settled) return;
+				settled = true;
+				signal?.removeEventListener("abort", onAbort);
+				binding.pendingTools.delete(invocation.id);
+				release?.();
+				release = undefined;
+				resolve(result);
+			};
+			const onAbort = () => finish(aborted());
 			try {
 				release = binding.connection.holdPromptWatchdog(binding.session.sessionId);
-				const held = release;
-				binding.pendingTools.set(invocation.id, { invocation, resolve: (result) => { held(); resolve(result); } });
+				binding.pendingTools.set(invocation.id, { invocation, resolve: finish });
 				// End the slice that received this call; by the time the timer fires Pi may already
 				// be streaming the continuation through a newer writer.
 				batchWriter.toolCall(invocation.id, invocation.name, invocation.arguments);
@@ -1507,9 +1537,19 @@ export class AntigravityRuntime {
 				}, TOOL_BATCH_MS);
 				binding.toolBatchTimer = batchTimer;
 				binding.toolBatchTimer.unref();
+				if (signal) {
+					if (signal.aborted) {
+						onAbort();
+						return;
+					}
+					signal.addEventListener("abort", onAbort, { once: true });
+				}
 			} catch {
+				settled = true;
+				signal?.removeEventListener("abort", onAbort);
 				binding.pendingTools.delete(invocation.id);
 				release?.();
+				release = undefined;
 				resolve({ content: [{ type: "text", text: "Pi could not accept the tool call" }], isError: true });
 			}
 		});
@@ -2015,7 +2055,7 @@ function abortTurn(binding: Binding): void {
 function cancelPiTools(binding: Binding, reason: string): void {
 	if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
 	binding.toolBatchTimer = undefined;
-	for (const pending of binding.pendingTools.values()) {
+	for (const pending of [...binding.pendingTools.values()]) {
 		pending.resolve({ content: [{ type: "text", text: reason }], isError: true });
 	}
 	binding.pendingTools.clear();
