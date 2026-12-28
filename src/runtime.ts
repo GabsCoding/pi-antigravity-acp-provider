@@ -3,6 +3,7 @@ import type {
 	CreateElicitationRequest,
 	CreateElicitationResponse,
 	InitializeResponse,
+	PromptResponse,
 	RequestPermissionRequest,
 	RequestPermissionResponse,
 	SessionNotification,
@@ -16,6 +17,7 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 	type ToolResultMessage,
+	type Usage,
 } from "@earendil-works/pi-ai";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "node:crypto";
@@ -66,7 +68,7 @@ import {
 	type ToolActivityMode,
 } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
-import { type PromptParts, buildPromptParts, currentSystemInstructions } from "./stream/context.js";
+import { type PromptParts, buildPromptParts, currentSystemInstructions, neutralizeSlashCommands } from "./stream/context.js";
 import { removeContextSpillFile, resolveContextSpillPath, writeContextSpillFile } from "./stream/context-spill.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { usageFromPrompt } from "./stream/usage.js";
@@ -110,6 +112,8 @@ interface Binding {
 	instructionsFingerprint: string | undefined;
 	needsReconstruction: boolean;
 	staleContextUsage: boolean;
+	stagingChunk: boolean;
+	stagingReply: string;
 	modelId: string;
 	messageCount: number;
 	historyFingerprint: string;
@@ -853,6 +857,8 @@ export class AntigravityRuntime {
 
 			let completeTurn: ((outcome: "returned" | "failed") => void) | undefined;
 			let promptReturned = false;
+			let stagingPending = false;
+			let stagedStarted = false;
 			let onTurnAbort: (() => void) | undefined;
 			try {
 				await this.modeChanges;
@@ -944,6 +950,12 @@ export class AntigravityRuntime {
 					options.signal.addEventListener("abort", onTurnAbort, { once: true });
 					if (options.signal.aborted) onTurnAbort();
 				}
+				if (parts.stagedPrompts.length > 0) {
+					stagedStarted = true;
+					stagingPending = true;
+					await this.runStagedPrompts(binding, parts.stagedPrompts, model, options.signal);
+					stagingPending = false;
+				}
 				let response = await binding.connection.prompt(
 					{ sessionId: binding.session.sessionId, prompt: parts.prompt },
 					options.signal,
@@ -966,7 +978,13 @@ export class AntigravityRuntime {
 					const kept = Math.min(next.messageCount, delta.messages.length);
 					binding.pendingContextCount = kept;
 					binding.pendingContextFingerprint = messagesFingerprint(delta.messages.slice(0, kept));
-					if (!adapted.prompt.length) break;
+					if (!adapted.prompt.length && adapted.stagedPrompts.length === 0) break;
+					if (adapted.stagedPrompts.length > 0) {
+						stagedStarted = true;
+						stagingPending = true;
+						await this.runStagedPrompts(binding, adapted.stagedPrompts, model, signal);
+						stagingPending = false;
+					}
 					this.metrics.record(response, usageFromPrompt(response, model));
 					response = await binding.connection.prompt({ sessionId: binding.session.sessionId, prompt: adapted.prompt }, signal);
 				}
@@ -980,22 +998,8 @@ export class AntigravityRuntime {
 				this.metrics.record(response, usage);
 				// agy reports exhaustion and overflow as ordinary replies; fail them before the turn is persisted.
 				const reply = activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join("");
-				// Only a reply with no inference usage, or a refusal, can be the server's notice rather than a model answer.
-				const rejected = usage.totalTokens === 0 || response.stopReason === "refusal";
-				const quota = rejected ? quotaExhaustion(reply) : undefined;
-				if (quota) {
-					throw new AntigravityAcpError("quota",
-						`Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`,
-						{
-							details: {
-								reason: "account_exhausted",
-								model: binding.modelId,
-								...(quota.resetAt ? { resetAt: quota.resetAt } : {}),
-							},
-						});
-				}
-				const overflow = rejected ? contextOverflow(reply) : undefined;
-				if (overflow) throw new AntigravityAcpError("overflow", overflow);
+				const notice = rejectedNoticeError(reply, response, usage, binding.modelId);
+				if (notice) throw notice;
 				// Keep empty usage when finishing a warm prompt after mid-turn compaction so Pi does not re-compact on stale pre-compaction context size.
 				if (!binding.staleContextUsage) {
 					if (binding.contextUsed !== undefined) {
@@ -1037,16 +1041,25 @@ export class AntigravityRuntime {
 				}
 				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
 				const refused = error instanceof AntigravityAcpError && (error.code === "quota" || error.code === "overflow");
-				// Evict closing connections before failing the stream can wake a retry.
-				if (!refused && isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
+				const invalidatedForStaging = stagingPending || stagedStarted;
+				if (invalidatedForStaging) {
+					binding.stagingChunk = false;
+					binding.stagingReply = "";
+					await this.invalidateBinding(binding);
+				} else if (!refused && isConnectionDead(binding.connection)) {
+					// Evict closing connections before failing the stream can wake a retry.
+					await this.dropBinding(key, binding);
+				}
 				binding.writer?.fail(error, isAbort(error));
 				// agy keeps a refused prompt in its session while Pi does not count it as seen, so a retry on that
 				// session would append the unseen tail again; rebuild the next turn from Pi history instead.
 				// Closing first would fail the stream with a generic error. A retry waits for this turn's queue.
-				if (refused) await this.dropBinding(key, binding, true);
+				if (refused && !invalidatedForStaging) await this.dropBinding(key, binding, true);
 				throw error;
 			} finally {
 				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
+				binding.stagingChunk = false;
+				binding.stagingReply = "";
 				// ACP can time out before Pi's tool finishes; replay late results in a new prompt, not a dead continuation.
 				cancelPermission(binding);
 				cancelPiTools(binding, "Antigravity prompt ended before Pi returned the tool result");
@@ -1319,6 +1332,8 @@ export class AntigravityRuntime {
 				instructionsFingerprint: undefined,
 				needsReconstruction: false,
 				staleContextUsage: false,
+				stagingChunk: false,
+				stagingReply: "",
 				modelId: acpModelId,
 				messageCount: restored && saved ? saved.messageCount : 0,
 				historyFingerprint: restored && saved ? saved.historyFingerprint : messagesFingerprint([]),
@@ -1393,10 +1408,53 @@ export class AntigravityRuntime {
 		this.discardedSessions.delete(binding.piSessionId);
 	}
 
+	private async runStagedPrompts(
+		binding: Binding,
+		stagedPrompts: ContentBlock[][],
+		model: AntigravityModel,
+		signal?: AbortSignal,
+	): Promise<void> {
+		binding.stagingChunk = true;
+		try {
+			for (let index = 0; index < stagedPrompts.length; index++) {
+				if (signal?.aborted || binding.abortRequested) throw abortError();
+				if (isConnectionDead(binding.connection)) {
+					throw new AntigravityAcpError("process_exit", "Antigravity ACP connection closed during long-prompt staging");
+				}
+				binding.stagingReply = "";
+				const response = await binding.connection.prompt(
+					{ sessionId: binding.session.sessionId, prompt: stagedPrompts[index]! },
+					signal,
+				);
+				const usage = usageFromPrompt(response, model);
+				const notice = rejectedNoticeError(binding.stagingReply, response, usage, binding.modelId);
+				if (notice) throw notice;
+				if (response.stopReason !== "end_turn") {
+					if (response.stopReason === "cancelled") throw abortError();
+					throw new AntigravityAcpError("protocol",
+						`Antigravity did not acknowledge long-prompt staging part ${index + 1}/${stagedPrompts.length + 1} (stopReason: ${response.stopReason})`);
+				}
+				if (signal?.aborted || binding.abortRequested) throw abortError();
+				if (isConnectionDead(binding.connection)) {
+					throw new AntigravityAcpError("process_exit", "Antigravity ACP connection closed during long-prompt staging");
+				}
+			}
+		} finally {
+			binding.stagingChunk = false;
+			binding.stagingReply = "";
+		}
+	}
+
 	private requestPiTool(
 		binding: Binding | undefined,
 		invocation: PiToolInvocation,
 	): Promise<CallToolResult> {
+		if (binding?.stagingChunk) {
+			return Promise.resolve({
+				content: [{ type: "text", text: "Antigravity requested a Pi tool during long-prompt staging; tools are unavailable until the final chunk. Wait for the final chunk." }],
+				isError: true,
+			});
+		}
 		const batchWriter = binding?.writer;
 		if (!binding || !batchWriter || batchWriter.finished || binding.permission || binding.abortRequested) {
 			return Promise.resolve({
@@ -1432,6 +1490,7 @@ export class AntigravityRuntime {
 		binding: Binding | undefined,
 		request: CreateElicitationRequest,
 	): Promise<CreateElicitationResponse> {
+		if (binding?.stagingChunk) return { action: "cancel" };
 		const form = elicitationForm(request);
 		if (!binding || !("sessionId" in request) || request.sessionId !== binding.session.sessionId || !form) {
 			return { action: "cancel" };
@@ -1452,6 +1511,7 @@ export class AntigravityRuntime {
 		binding: Binding | undefined,
 		request: RequestPermissionRequest,
 	): Promise<RequestPermissionResponse> {
+		if (binding?.stagingChunk) return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		// In yolo the Pi permission helper is inactive; fail closed if ACP still asks.
 		if (!binding?.writer || binding.mode === "yolo" || binding.writer.finished || binding.permission || binding.abortRequested || request.sessionId !== binding.session.sessionId) {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
@@ -1490,7 +1550,14 @@ export class AntigravityRuntime {
 			return;
 		}
 		if (!binding.writer) return;
-		for (const activity of mapSessionUpdate(notification)) {
+		const activities = mapSessionUpdate(notification);
+		if (binding.stagingChunk) {
+			for (const activity of activities) {
+				if (activity.type === "text") binding.stagingReply += activity.delta;
+			}
+			return;
+		}
+		for (const activity of activities) {
 			if (activity.type === "text") binding.writer.text(activity.delta);
 			else if (activity.type === "thought") binding.writer.thinking(activity.delta);
 			else if (activity.type === "plan") binding.writer.thinking(activity.text);
@@ -1707,19 +1774,52 @@ async function authenticateForCredential(
 
 function adaptPromptToCapabilities(parts: PromptParts, initialize: InitializeResponse): PromptParts {
 	const capabilities = initialize.agentCapabilities?.promptCapabilities;
-	const output: ContentBlock[] = [];
-	for (const block of parts.prompt) {
-		if (block.type === "image" && capabilities?.image !== true) {
-			throw new AntigravityAcpError("invalid_input", "This Antigravity ACP runtime did not advertise image input");
+	const adapt = (blocks: ContentBlock[]): ContentBlock[] => {
+		const output: ContentBlock[] = [];
+		for (const block of blocks) {
+			if (block.type === "image" && capabilities?.image !== true) {
+				throw new AntigravityAcpError("invalid_input", "This Antigravity ACP runtime did not advertise image input");
+			}
+			if (block.type === "resource" && capabilities?.embeddedContext !== true) {
+				const resource = block.resource;
+				if ("text" in resource) output.push({ type: "text", text: neutralizeSlashCommands(resource.text) });
+				continue;
+			}
+			output.push(block);
 		}
-		if (block.type === "resource" && capabilities?.embeddedContext !== true) {
-			const resource = block.resource;
-			if ("text" in resource) output.push({ type: "text", text: resource.text });
-			continue;
-		}
-		output.push(block);
+		return output;
+	};
+	return {
+		...parts,
+		prompt: adapt(parts.prompt),
+		stagedPrompts: parts.stagedPrompts.map(adapt),
+	};
+}
+
+function rejectedNoticeError(
+	reply: string,
+	response: PromptResponse,
+	usage: Usage,
+	modelId: string,
+): AntigravityAcpError | undefined {
+	// Only a reply with no inference usage, or a refusal, can be the server's notice rather than a model answer.
+	const rejected = usage.totalTokens === 0 || response.stopReason === "refusal";
+	if (!rejected) return undefined;
+	const quota = quotaExhaustion(reply);
+	if (quota) {
+		return new AntigravityAcpError("quota",
+			`Antigravity quota exceeded for ${modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`,
+			{
+				details: {
+					reason: "account_exhausted",
+					model: modelId,
+					...(quota.resetAt ? { resetAt: quota.resetAt } : {}),
+				},
+			});
 	}
-	return { ...parts, prompt: output };
+	const overflow = contextOverflow(reply);
+	if (overflow) return new AntigravityAcpError("overflow", overflow);
+	return undefined;
 }
 
 function permissionView(permission: PendingPermission): PermissionView {

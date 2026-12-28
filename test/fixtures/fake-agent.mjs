@@ -93,9 +93,9 @@ for await (const line of rl) {
 		resumeAfterPermission = undefined;
 	} else if (id === "permission-1" && method === undefined) {
 		if (permissionPromptId === undefined) continue;
-		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
-			JSON.stringify({ method: "permission/continue" }) + "\n");
 		const decision = message.result?.outcome?.outcome ?? "cancelled";
+		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+			JSON.stringify({ method: "permission/continue", outcome: decision }) + "\n");
 		send({
 			jsonrpc: "2.0",
 			method: "session/update",
@@ -132,7 +132,7 @@ for await (const line of rl) {
 				agentCapabilities: {
 					...(scenario === "modern-meta" ? { _meta: { antigravity: { systemPrompt: { append: true } } } } : {}),
 					loadSession: true,
-					promptCapabilities: { image: true, embeddedContext: true },
+					promptCapabilities: { image: true, embeddedContext: process.env.FAKE_AGENT_EMBEDDED_CONTEXT !== "0" },
 					...(scenario === "native-cli" || scenario === "no-mcp-capabilities" ? {} : {
 						mcpCapabilities: { http: scenario !== "no-mcp" },
 					}),
@@ -300,6 +300,10 @@ for await (const line of rl) {
 		send({ jsonrpc: "2.0", id, result: {} });
 	} else if (method === "session/prompt") {
 		const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		const stagedMatch = /long-prompt part (\d+)\/(\d+)/u.exec(params.prompt
+			.filter((block) => block.type === "text").map((block) => block.text).join("\n"));
+		const stagedPart = stagedMatch ? Number(stagedMatch[1]) : undefined;
+		const stagedTotal = stagedMatch ? Number(stagedMatch[2]) : undefined;
 		// agy runs these slash commands itself instead of prompting the model.
 		const joined = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("").trim();
 		const slash = joined === "/logout" ? "logout" : /^\/usage(?:\s|$)/iu.test(joined) ? "usage"
@@ -375,6 +379,60 @@ for await (const line of rl) {
 		const notify = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
 		// agy reports the context size after each inference; setup sends used: 0.
 		const usageUpdate = (used) => notify({ sessionUpdate: "usage_update", used, size: 1048576 });
+		if (stagedPart !== undefined && stagedTotal !== undefined && stagedPart < stagedTotal) {
+			if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+				`${JSON.stringify({ method: "staging/part", part: stagedPart, total: stagedTotal, pid: process.pid })}\n`);
+			if (scenario === "staging-error") {
+				send({ jsonrpc: "2.0", id, error: { code: -32603, message: "staged failure" } });
+				continue;
+			}
+			if (scenario === "staging-hang") {
+				hangingPromptId = id;
+				continue;
+			}
+			if (scenario === "staging-quota") {
+				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Usage Limit Reached\n\nYou have reached your current quota for this period." } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				continue;
+			}
+			if (scenario === "staging-overflow") {
+				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1098935." } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				continue;
+			}
+			if (scenario === "staging-tool" && mcpServer) {
+				void invokeMcpTool(mcpServer, undefined, undefined, { name: "pi_echo", arguments: { text: "staged tool attempt" } }).then((result) => {
+					if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+						`${JSON.stringify({ method: "staging/tool-result", result })}\n`);
+					notify({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Staging tool rejected" } });
+					notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } });
+					send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				}).catch((error) => {
+					if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+						`${JSON.stringify({ method: "staging/tool-result", error: error?.message ?? String(error) })}\n`);
+					notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } });
+					send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				});
+				continue;
+			}
+			if (scenario === "staging-permission") {
+				permissionPromptId = id;
+				send({ jsonrpc: "2.0", id: "permission-1", method: "session/request_permission", params: {
+					sessionId: params.sessionId,
+					toolCall: { toolCallId: "staged-native-tool", title: "Run native command during staging", kind: "execute" },
+					options: [
+						{ optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+						{ optionId: "reject-once", name: "Reject", kind: "reject_once" },
+					],
+				} });
+				continue;
+			}
+			notify({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Staging thought" } });
+			usageUpdate(123);
+			notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } });
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			continue;
+		}
 		if (params.prompt.at(-1)?.text === "native question") {
 			elicitationPromptId = id;
 			if (!formElicitation) {

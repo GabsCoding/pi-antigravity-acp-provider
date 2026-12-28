@@ -17,7 +17,7 @@ import { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND } from
 import { saveOrchestratorMode, savePermissionMode, type PermissionMode } from "../src/config.js";
 import type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 import type { PiEventWriter } from "../src/stream/pi-events.js";
-import { buildPromptParts } from "../src/stream/context.js";
+import { buildPromptParts, neutralizeSlashCommands } from "../src/stream/context.js";
 import { piToolFingerprint, PiMcpBridge } from "../src/mcp/bridge.js";
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
@@ -35,14 +35,16 @@ function setup(
 	scenario?: string,
 	mode: PermissionMode = "yolo",
 	store?: AcpSessionStore,
-	runtimeOptions?: { maxBindings?: number; idleMs?: number; modeIds?: string[]; restoredModeIds?: string[]; emitModeUpdates?: boolean },
+	runtimeOptions?: { maxBindings?: number; idleMs?: number; modeIds?: string[]; restoredModeIds?: string[]; emitModeUpdates?: boolean; promptIdleTimeoutMs?: number; embeddedContext?: boolean },
 ) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-runtime-safety-")); roots.push(root);
 	const log = path.join(root, "calls.jsonl"); fs.writeFileSync(log, "");
 	const connections: AntigravityAcpConnection[] = [];
 	const runtime = new AntigravityRuntime((options) => {
-		const connection = new AntigravityAcpConnection({ ...options, command: process.execPath,
-			args: [fakeAgent, ...(scenario ? [scenario] : [])], env: { ...options.env, FAKE_AGENT_LOG_FILE: log, FAKE_AGENT_MODE_IDS: runtimeOptions?.modeIds?.join(","), FAKE_AGENT_RESTORED_MODE_IDS: runtimeOptions?.restoredModeIds?.join(","), ...(runtimeOptions?.emitModeUpdates ? { FAKE_AGENT_EMIT_MODE_UPDATES: "1" } : {}) } });
+		const connection = new AntigravityAcpConnection({ ...options,
+			...(runtimeOptions?.promptIdleTimeoutMs !== undefined ? { promptIdleTimeoutMs: runtimeOptions.promptIdleTimeoutMs } : {}),
+			command: process.execPath,
+			args: [fakeAgent, ...(scenario ? [scenario] : [])], env: { ...options.env, FAKE_AGENT_LOG_FILE: log, FAKE_AGENT_MODE_IDS: runtimeOptions?.modeIds?.join(","), FAKE_AGENT_RESTORED_MODE_IDS: runtimeOptions?.restoredModeIds?.join(","), ...(runtimeOptions?.emitModeUpdates ? { FAKE_AGENT_EMIT_MODE_UPDATES: "1" } : {}), ...(runtimeOptions?.embeddedContext === false ? { FAKE_AGENT_EMBEDDED_CONTEXT: "0" } : {}) } });
 		connections.push(connection); return connection;
 	}, mode, store, runtimeOptions);
 	runtimes.push(runtime);
@@ -1082,6 +1084,223 @@ describe("context handoff transport", () => {
 		expect(reconstruction).toContain("RESULT_TAIL");
 		expect(Buffer.byteLength(reconstruction)).toBeGreaterThan(170_000);
 		expect(prompt.reduce((sum, block) => sum + Buffer.byteLength(block.resource?.text ?? block.text ?? ""), 0)).toBeLessThanOrEqual(180_000);
+	});
+});
+
+describe("long-prompt sequential staging", () => {
+	const PROMPT_BYTES_LIMIT = 180_000;
+	function longRequest(marker: string): string {
+		const lines = [`${marker}_START`];
+		for (let index = 0; index < 1_600; index++) lines.push(`${marker}_LINE_${index}_${"0123456789abcdef".repeat(8)}`);
+		lines.push(`${marker}_END`);
+		return lines.join("\n");
+	}
+	function promptBytes(prompt: unknown): number {
+		const blocks = prompt as Array<{ type: string; text?: string; resource?: { text?: string } }>;
+		return blocks.reduce((sum, block) => sum + Buffer.byteLength(
+			block.type === "text" ? block.text ?? "" : block.type === "resource" ? block.resource?.text ?? "" : "", "utf8"), 0);
+	}
+	function chunkPart(prompt: unknown): { part: number; total: number } {
+		const blocks = prompt as Array<{ type: string; text?: string }>;
+		const match = /long-prompt part (\d+)\/(\d+)/u.exec(blocks.map((block) => block.type === "text" ? block.text ?? "" : "").join("\n"));
+		if (!match) throw new Error("missing long-prompt part marker");
+		return { part: Number(match[1]), total: Number(match[2]) };
+	}
+	function chunkSlice(prompt: unknown): string {
+		const blocks = prompt as Array<{ type: string; text?: string }>;
+		const headerIndex = blocks.findIndex((block) => block.type === "text" && /long-prompt part \d+\/\d+/u.test(block.text ?? ""));
+		if (headerIndex < 0) throw new Error("missing long-prompt header");
+		const slice = blocks.slice(headerIndex + 1).find((block) => block.type === "text");
+		if (!slice?.text) throw new Error("missing long-prompt slice");
+		return slice.text;
+	}
+
+	it("delivers a compaction-shaped oversized request sequentially on one ACP session without leaking staging replies", async () => {
+		const { runtime, entries, connections } = setup();
+		const request = `COMPACTION_START\n${longRequest("COMPACT")}\nCOMPACTION_END`;
+		const context = normalizeContext({ systemPrompt: "COMPACTION_RULES", tools: [], messages: [user(request)] });
+		const message = await drain(runtime.stream(model, context, { sessionId: "long-compaction", apiKey: "test-key" }));
+		expect(message.stopReason).toBe("stop");
+		expect(message.content).toEqual([
+			{ type: "thinking", thinking: "Checking" },
+			{ type: "text", text: "Hello" },
+		]);
+		expect(message.usage.totalTokens).toBe(10);
+		expect(JSON.stringify(message.content)).not.toContain("Staging");
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts.length).toBeGreaterThanOrEqual(2);
+		const total = chunkPart(prompts[0]!.prompt).total;
+		expect(total).toBe(prompts.length);
+		const pid = prompts[0]!.pid;
+		const sessionId = prompts[0]!.sessionId;
+		for (const [index, entry] of prompts.entries()) {
+			const { part, total: chunkTotal } = chunkPart(entry.prompt);
+			expect(part).toBe(index + 1);
+			expect(chunkTotal).toBe(total);
+			expect(entry.pid).toBe(pid);
+			expect(entry.sessionId).toBe(sessionId);
+			expect(promptBytes(entry.prompt)).toBeLessThanOrEqual(PROMPT_BYTES_LIMIT);
+			if (part === 1) expect(JSON.stringify(entry.prompt)).toContain("COMPACTION_RULES");
+			if (part < total) expect(JSON.stringify(entry.prompt)).toContain("Reply only with OK.");
+			else expect(JSON.stringify(entry.prompt)).toMatch(/Respond to the complete Pi user request from parts 1-/u);
+		}
+		const reassembled = prompts.map((entry) => chunkSlice(entry.prompt)).join("").replaceAll("\u200B", "");
+		expect(reassembled).toBe(request);
+		expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(1);
+		expect(connections).toHaveLength(1);
+		expect(connections[0]!.process.alive).toBe(true);
+	});
+
+	it("neutralizes slash commands on embeddedContext fallback and keeps oversized chunks within budget", async () => {
+		const { runtime, entries, connections } = setup(undefined, "yolo", undefined, { embeddedContext: false });
+		const instructions = `/plan keep rules\n${"/plan repeated rule line\n".repeat(1_500)}`;
+		const context = normalizeContext({ systemPrompt: instructions, tools: [], messages: [user(longRequest("FALLBACK"))] });
+		const message = await drain(runtime.stream(model, context, { sessionId: "long-fallback", apiKey: "test-key" }));
+		expect(message.stopReason).toBe("stop");
+		expect(message.content).toEqual([
+			{ type: "thinking", thinking: "Checking" },
+			{ type: "text", text: "Hello" },
+		]);
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts.length).toBeGreaterThanOrEqual(2);
+		for (const prompt of prompts) {
+			expect(promptBytes(prompt.prompt)).toBeLessThanOrEqual(PROMPT_BYTES_LIMIT);
+			const blocks = prompt.prompt as Array<{ type: string; text?: string; resource?: { text?: string } }>;
+			expect(blocks.some((block) => block.type === "resource")).toBe(false);
+			const joined = blocks.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n");
+			expect(joined).not.toMatch(/(^|[\s\x1c-\x1f\x85])\/(?:plan|usage|logout)(?:[\s\x1c-\x1f\x85]|$)/iu);
+		}
+		const firstBlocks = prompts[0]!.prompt as Array<{ type: string; text?: string }>;
+		const firstJoined = firstBlocks.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n");
+		expect(firstJoined).toContain("\u200B/plan");
+		expect(new Set(prompts.map((entry) => entry.pid)).size).toBe(1);
+		expect(connections).toHaveLength(1);
+	});
+
+	it("keeps embeddedContext fallback within budget when tail truncation exposes a slash command", async () => {
+		const { runtime, entries, connections } = setup(undefined, "yolo", undefined, { embeddedContext: false });
+		const context = normalizeContext({ tools: [], messages: [
+			user("R".repeat(359_000), 1),
+			{ role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } }],
+				api: model.api, provider: "antigravity-acp", model: "auto",
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "toolUse", timestamp: 2 },
+			{ role: "toolResult", toolCallId: "call-1", toolName: "read",
+				content: [{ type: "text", text: "x".repeat(1_000) + "/plan " + "z".repeat(179_348) }],
+				isError: false, timestamp: 3 },
+		] });
+		const message = await drain(runtime.stream(model, context, { sessionId: "long-fallback-tail", apiKey: "test-key" }));
+		expect(message.stopReason).toBe("stop");
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts.length).toBeGreaterThanOrEqual(2);
+		for (const prompt of prompts) expect(promptBytes(prompt.prompt)).toBeLessThanOrEqual(PROMPT_BYTES_LIMIT);
+		const firstBlocks = prompts[0]!.prompt as Array<{ type: string; text?: string }>;
+		const firstText = firstBlocks.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n");
+		expect(neutralizeSlashCommands(firstText)).toBe(firstText);
+		expect(firstText).not.toMatch(/(^|[\s\x1c-\x1f\x85])\/(?:plan|usage|logout)(?:[\s\x1c-\x1f\x85]|$)/iu);
+		expect(connections).toHaveLength(1);
+	});
+
+	it("denies tool calls attempted during an intermediate chunk without mutating the turn", async () => {
+		const { runtime, entries, connections } = setup("staging-tool");
+		const message = await drain(runtime.stream(model, { tools, messages: [user(longRequest("STAGING_TOOL"))] }, {
+			sessionId: "long-tool", apiKey: "test-key",
+		}));
+		expect(message.stopReason).toBe("stop");
+		expect(message.content.some((block) => block.type === "toolCall")).toBe(false);
+		expect(JSON.stringify(message.content)).not.toContain("OK");
+		const toolResult = entries().find((entry) => entry.method === "staging/tool-result");
+		expect(toolResult).toBeDefined();
+		expect(JSON.stringify(toolResult)).toMatch(/final chunk/iu);
+		expect(entries().some((entry) => entry.method === "bridge/continue")).toBe(false);
+		expect((await runtime.snapshot()).processes[0]?.waitingForTools).toBe(0);
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts.length).toBeGreaterThanOrEqual(2);
+		expect(new Set(prompts.map((entry) => entry.pid)).size).toBe(1);
+		expect(connections).toHaveLength(1);
+	});
+
+	it("denies permission requests attempted during an intermediate chunk without exposing a tool call", async () => {
+		const { runtime, entries, connections } = setup("staging-permission", "default");
+		const message = await drain(runtime.stream(model, { tools, messages: [user(longRequest("STAGINGPERM"))] }, {
+			sessionId: "long-permission", apiKey: "test-key",
+		}));
+		expect(message.stopReason).toBe("stop");
+		expect(message.content.some((block) => block.type === "toolCall" && block.name === PERMISSION_TOOL_NAME)).toBe(false);
+		expect(JSON.stringify(message.content)).not.toContain("Decision:");
+		const decision = entries().find((entry) => entry.method === "permission/continue");
+		expect(decision).toMatchObject({ outcome: "cancelled" });
+		expect((await runtime.snapshot()).processes[0]?.waitingForPermission).toBe(false);
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts.length).toBeGreaterThanOrEqual(2);
+		expect(new Set(prompts.map((entry) => entry.pid)).size).toBe(1);
+		expect(connections).toHaveLength(1);
+	});
+
+	it.each(["staging-error", "staging-quota", "staging-overflow"] as const)("drops a half-staged binding when an intermediate chunk fails (%s)", async (scenario) => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime, entries, connections } = setup(scenario, "yolo", store);
+		const failed = await drain(runtime.stream(model, { messages: [user(longRequest("FAIL"))] }, {
+			sessionId: "long-fail", apiKey: "test-key",
+		}));
+		expect(failed.stopReason).toBe("error");
+		if (scenario === "staging-quota") expect(failed.errorMessage).toMatch(/quota exceeded/u);
+		else if (scenario === "staging-overflow") expect(failed.errorMessage).toMatch(/context overflow/u);
+		else expect(failed.errorMessage).toContain("staged failure");
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("long-fail")).toBeUndefined();
+		expect(connections).toHaveLength(1);
+		expect(connections[0]!.process.alive).toBe(false);
+		const next = await drain(runtime.stream(model, { messages: [user("small next turn")] }, {
+			sessionId: "long-fail", apiKey: "test-key",
+		}));
+		expect(next.stopReason).toBe("stop");
+		expect(connections).toHaveLength(2);
+		expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(2);
+		expect(entries().some((entry) => entry.method === "session/resume" || entry.method === "session/load")).toBe(false);
+	});
+
+	it("drops a half-staged binding when an intermediate chunk aborts so the next turn starts fresh", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime, entries, connections } = setup("staging-hang", "yolo", store);
+		const controller = new AbortController();
+		const aborted = drain(runtime.stream(model, { messages: [user(longRequest("ABORT"))] }, {
+			sessionId: "long-abort", apiKey: "test-key", signal: controller.signal,
+		}));
+		await vi.waitFor(() => expect(entries().some((entry) => entry.method === "session/prompt")).toBe(true));
+		controller.abort();
+		const failed = await aborted;
+		expect(failed.stopReason).toBe("aborted");
+		expect(failed.content).toEqual([]);
+		await vi.waitFor(async () => expect((await runtime.snapshot()).bindings).toBe(0));
+		expect(store.get("long-abort")).toBeUndefined();
+		await connections[0]!.process.exited;
+		expect(connections[0]!.process.alive).toBe(false);
+		const next = await drain(runtime.stream(model, { messages: [user("small next turn")] }, {
+			sessionId: "long-abort", apiKey: "test-key",
+		}));
+		expect(next.stopReason).toBe("stop");
+		expect(connections).toHaveLength(2);
+		expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(2);
+		expect(entries().some((entry) => entry.method === "session/resume" || entry.method === "session/load")).toBe(false);
+	});
+
+	it("drops a half-staged binding when an intermediate chunk times out", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime, connections } = setup("staging-hang", "yolo", store, { promptIdleTimeoutMs: 60 });
+		const failed = await drain(runtime.stream(model, { messages: [user(longRequest("TIMEOUT"))] }, {
+			sessionId: "long-timeout", apiKey: "test-key",
+		}));
+		expect(failed.stopReason).toBe("error");
+		expect(failed.errorMessage).toMatch(/timed out/u);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("long-timeout")).toBeUndefined();
+		await connections[0]!.process.exited;
+		expect(connections[0]!.process.alive).toBe(false);
 	});
 });
 

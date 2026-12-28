@@ -36,6 +36,22 @@ function promptBytes(prompt: ReturnType<typeof buildPromptParts>["prompt"]): num
 		block.type === "text" ? block.text : block.type === "resource" ? resourceText(block) : "",
 	), 0);
 }
+function chunkSlices(parts: ReturnType<typeof buildPromptParts>) {
+	const chunks = [...parts.stagedPrompts, parts.prompt];
+	const headers: string[] = [];
+	const slices: string[] = [];
+	for (const chunk of chunks) {
+		const headerIndex = chunk.findIndex((block) => block.type === "text" && /long-prompt part \d+\/\d+/u.test(block.text));
+		if (headerIndex < 0) throw new Error("missing long-prompt header");
+		const header = chunk[headerIndex];
+		if (header?.type !== "text") throw new Error("expected header text");
+		headers.push(header.text);
+		const slice = chunk[headerIndex + 1];
+		if (slice?.type !== "text") throw new Error("expected chunk text slice");
+		slices.push(slice.text);
+	}
+	return { chunks, headers, slices };
+}
 
 describe("bounded context reconstruction", () => {
 	it("delivers the active request and images explicitly despite an oversized tool result", () => {
@@ -110,15 +126,20 @@ describe("bounded context reconstruction", () => {
 		expect(buildPromptParts(context, true).prompt).toEqual([{ type: "text", text: request }]);
 	});
 
-	it("rejects text that cannot fit even with history removed instead of clipping the request", () => {
-		const context: Context = {
+	it("keeps oversized requests intact by staging chunks instead of clipping them", () => {
+		const fresh = buildPromptParts({
 			systemPrompt: "π".repeat(15_000),
 			messages: [{ role: "user", content: "世".repeat(51_000), timestamp: 1 }],
-		};
-		expect(() => buildPromptParts(context, true)).toThrow("shorten them rather than truncating the request");
-		expect(() => buildPromptParts({
+		}, true);
+		expect(fresh.stagedPrompts.length).toBeGreaterThanOrEqual(1);
+		expect(promptBytes(fresh.prompt)).toBeLessThanOrEqual(LIMIT);
+		const warm = buildPromptParts({
 			messages: [{ role: "user", content: "🔹".repeat(46_000), timestamp: 1 }],
-		}, false)).toThrow("shorten them rather than truncating the request");
+		}, false);
+		expect(warm.stagedPrompts.length).toBeGreaterThanOrEqual(1);
+		for (const chunk of [...fresh.stagedPrompts, fresh.prompt, ...warm.stagedPrompts, warm.prompt]) {
+			expect(promptBytes(chunk)).toBeLessThanOrEqual(LIMIT);
+		}
 	});
 
 	it("reserves the mandatory framing in the standalone instruction ceiling", () => {
@@ -273,6 +294,249 @@ describe("bounded context reconstruction", () => {
 		] };
 		expect(buildPromptParts(context, true).prompt.at(-1)).toEqual({ type: "text", text: "REQUEST" });
 		expect(buildPromptParts(context, false, 0).prompt).toEqual([{ type: "text", text: "REQUEST" }]);
+	});
+});
+
+describe("sequential long-prompt chunking", () => {
+	it("leaves the single-prompt fast path unchanged when the request fits", () => {
+		const request = "x".repeat(LIMIT - 2_000);
+		const parts = buildPromptParts({
+			systemPrompt: "RULES",
+			messages: [{ role: "user", content: request, timestamp: 1 }],
+		}, true);
+		expect(parts.stagedPrompts).toEqual([]);
+		expect(parts.prompt[0]?.type).toBe("resource");
+		expect(resourceText(parts.prompt[0])).toContain("RULES");
+		expect(parts.prompt.at(-1)).toEqual({ type: "text", text: request });
+		expect(promptBytes(parts.prompt)).toBeLessThanOrEqual(LIMIT);
+	});
+
+	it("chunks an oversized compaction-shaped request losslessly within the byte limit", () => {
+		const body = `<conversation>\n${"line of compacted history 0123456789\n".repeat(6_000)}</conversation>`;
+		expect(Buffer.byteLength(body)).toBeGreaterThan(LIMIT);
+		const parts = buildPromptParts({
+			systemPrompt: "COMPACTION_RULES",
+			tools: [],
+			messages: [{ role: "user", content: body, timestamp: 1 }],
+		}, true);
+		const { chunks, headers, slices } = chunkSlices(parts);
+		const total = chunks.length;
+		expect(total).toBeGreaterThanOrEqual(2);
+		expect(parts.stagedPrompts).toHaveLength(total - 1);
+		for (const chunk of chunks) expect(promptBytes(chunk)).toBeLessThanOrEqual(LIMIT);
+		expect(headers[0]).toContain(`long-prompt part 1/${total}`);
+		expect(headers[0]).toContain("Reply only with OK.");
+		for (let index = 1; index < total - 1; index++) {
+			expect(headers[index]).toContain(`long-prompt part ${index + 1}/${total}`);
+			expect(headers[index]).toMatch(/Do not answer, summarize, or invoke tools yet\. Reply only with OK\./u);
+		}
+		expect(headers.at(-1)).toContain(`long-prompt part ${total}/${total}`);
+		expect(headers.at(-1)).not.toContain("Reply only with OK.");
+		const finalText = chunks.at(-1)!.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		expect(finalText).toMatch(/Respond to the complete Pi user request from parts 1-/u);
+		expect(chunks[0]![0]?.type).toBe("resource");
+		expect(resourceText(chunks[0]![0])).toContain("COMPACTION_RULES");
+		expect(slices.join("").replaceAll("\u200B", "")).toBe(body);
+	});
+
+	it("never splits UTF-8 code points or UTF-16 surrogate pairs across chunks", () => {
+		const body = `MULTIBYTE_START${"世".repeat(40_000)} ${"😀".repeat(25_000)}MULTIBYTE_END`;
+		expect(Buffer.byteLength(body)).toBeGreaterThan(LIMIT);
+		const parts = buildPromptParts({ messages: [{ role: "user", content: body, timestamp: 1 }] }, true);
+		const { chunks, slices } = chunkSlices(parts);
+		expect(chunks.length).toBeGreaterThanOrEqual(2);
+		for (const chunk of chunks) {
+			expect(promptBytes(chunk)).toBeLessThanOrEqual(LIMIT);
+			for (const block of chunk) {
+				if (block.type !== "text") continue;
+				expect(block.text).not.toMatch(/[\uD800-\uDFFF]/u);
+				expect(Buffer.from(block.text, "utf8").toString("utf8")).toBe(block.text);
+			}
+		}
+		expect(slices.join("")).toBe(body);
+	});
+
+	it("neutralizes slash commands on every emitted chunk", () => {
+		const body = `SLASH_START\n${"/plan keep this text ".concat("a".repeat(600)).concat("\n").repeat(400)}/logout\n/usage\nSLASH_END`;
+		expect(Buffer.byteLength(body)).toBeGreaterThan(LIMIT);
+		const parts = buildPromptParts({ messages: [{ role: "user", content: body, timestamp: 1 }] }, true);
+		const { chunks, slices } = chunkSlices(parts);
+		expect(chunks.length).toBeGreaterThanOrEqual(2);
+		for (const slice of slices) {
+			expect(slice).not.toMatch(/(^|[\s\x1c-\x1f\x85])\/(?:plan|usage|logout)(?:[\s\x1c-\x1f\x85]|$)/iu);
+		}
+		expect(slices.join("").replaceAll("\u200B", "")).toBe(body);
+		const leading = `/usage ${"z".repeat(LIMIT + 10)}`;
+		const leadingSlices = chunkSlices(buildPromptParts({ messages: [{ role: "user", content: leading, timestamp: 1 }] }, true)).slices;
+		expect(leadingSlices[0]).not.toMatch(/^[\s\x1c-\x1f\x85]*\//u);
+		expect(leadingSlices.join("").replaceAll("\u200B", "")).toBe(leading);
+	});
+
+	it("attaches images only to the final chunk", () => {
+		const body = `IMAGE_START\n${"line with image request\n".repeat(9_000)}IMAGE_END`;
+		const context: Context = {
+			systemPrompt: "IMAGE_RULES",
+			messages: [
+				{ role: "user", content: [{ type: "text", text: body }, IMAGE], timestamp: 1 },
+				assistant([{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } }]),
+				{ ...result("tool done"), content: [{ type: "text", text: "tool done" }, TOOL_IMAGE] },
+			],
+		};
+		const { chunks } = chunkSlices(buildPromptParts(context, true));
+		expect(chunks.length).toBeGreaterThanOrEqual(2);
+		const final = chunks.at(-1)!;
+		for (const chunk of chunks.slice(0, -1)) expect(chunk.filter((block) => block.type === "image")).toEqual([]);
+		const finalImages = final.filter((block) => block.type === "image");
+		expect(finalImages).toHaveLength(2);
+		expect(finalImages).toEqual(expect.arrayContaining([IMAGE, TOOL_IMAGE]));
+		for (const chunk of chunks) expect(promptBytes(chunk)).toBeLessThanOrEqual(LIMIT);
+	});
+
+	it("still rejects oversized or framing-starved system instructions", () => {
+		const expectInvalid = (run: () => unknown, message: RegExp) => {
+			try {
+				run();
+				throw new Error("expected an invalid_input failure");
+			} catch (error) {
+				expect(error).toMatchObject({ code: "invalid_input" });
+				expect((error as Error).message).toMatch(message);
+			}
+		};
+		const hugeRequest = "x".repeat(LIMIT + 100);
+		expectInvalid(() => buildPromptParts({ systemPrompt: "π".repeat(100_000), messages: [
+			{ role: "user", content: hugeRequest, timestamp: 1 },
+		] }, true), /system instructions exceed/u);
+		const framing = Buffer.byteLength("# Pi session instructions\n\n\n\n---\n\n# Current Pi user request");
+		expectInvalid(() => buildPromptParts({ systemPrompt: "i".repeat(LIMIT - framing), messages: [
+			{ role: "user", content: hugeRequest, timestamp: 1 },
+		] }, true), /shorten them rather than truncating the request/u);
+	});
+
+	it("rejects requests that exceed the maximum staged chunk count", () => {
+		const huge = "x".repeat(LIMIT * 16 + 10_000);
+		let caught: unknown;
+		try {
+			buildPromptParts({ messages: [{ role: "user", content: huge, timestamp: 1 }] }, true);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toMatchObject({ code: "invalid_input" });
+		expect((caught as Error).message).toContain("16");
+		expect((caught as Error).message).toMatch(/chunk/iu);
+	});
+
+	it("includes bounded prior history in the first chunk resource when it fits", () => {
+		const context: Context = {
+			systemPrompt: "SYSTEM_RULES",
+			messages: [
+				{ role: "user", content: `PRIOR_HISTORY_MARKER ${"h".repeat(500)}`, timestamp: 1 },
+				assistant([{ type: "text", text: `PRIOR_ASSISTANT ${"a".repeat(500)}` }]),
+				{ role: "user", content: `CURRENT_START\n${"line\n".repeat(50_000)}CURRENT_END`, timestamp: 3 },
+			],
+		};
+		const { chunks, slices } = chunkSlices(buildPromptParts(context, true));
+		expect(chunks.length).toBeGreaterThanOrEqual(2);
+		expect(chunks[0]![0]?.type).toBe("resource");
+		const firstResource = resourceText(chunks[0]![0]);
+		expect(firstResource).toContain("SYSTEM_RULES");
+		expect(firstResource).toContain("PRIOR_HISTORY_MARKER");
+		expect(firstResource).toContain("PRIOR_ASSISTANT");
+		for (const chunk of chunks) expect(promptBytes(chunk)).toBeLessThanOrEqual(LIMIT);
+		expect(slices.join("").replaceAll("\u200B", "")).toContain("CURRENT_END");
+	});
+
+	it("preserves pinned tool history on chunk 1 alongside an oversized user request when it fits", () => {
+		const context = toolContext("x".repeat(2_000) + "RESULT_TAIL");
+		context.systemPrompt = "SYSTEM_RULES";
+		context.messages[0] = { role: "user", content: "R".repeat(359_000), timestamp: 1 };
+		const { chunks } = chunkSlices(buildPromptParts(context, true));
+		expect(chunks.length).toBeGreaterThanOrEqual(2);
+		expect(chunks[0]![0]?.type).toBe("resource");
+		const firstResource = resourceText(chunks[0]![0]);
+		expect(firstResource).toContain("SYSTEM_RULES");
+		expect(firstResource).toContain("[tool call read id=call-1]");
+		expect(firstResource).toContain("## Tool result (read id=call-1)");
+		expect(firstResource).toContain("RESULT_TAIL");
+		for (const chunk of chunks) expect(promptBytes(chunk)).toBeLessThanOrEqual(LIMIT);
+	});
+
+	it("fails closed when pinned tool history cannot fit alongside an oversized user request", () => {
+		const context = toolContext("SECRET_RESULT");
+		context.messages[0] = { role: "user", content: "R".repeat(200_000), timestamp: 1 };
+		context.messages[1] = assistant([{ type: "toolCall", id: "call-1", name: "SECRET" + "n".repeat(LIMIT), arguments: {} }]);
+		expect(() => buildPromptParts(context, true)).toThrow("latest Pi tool turn does not fit");
+		try {
+			buildPromptParts(context, true);
+		} catch (error) {
+			expect(error).toMatchObject({ code: "invalid_input" });
+			expect((error as Error).message).not.toMatch(/SECRET/u);
+		}
+	});
+
+	it("keeps a request that fits in 16 chunks despite an early newline", () => {
+		const body = "a".repeat(100_000) + "\n" + "b".repeat(2_699_999);
+		expect(Buffer.byteLength(body)).toBe(2_800_000);
+		const { chunks, slices } = chunkSlices(buildPromptParts({ messages: [{ role: "user", content: body, timestamp: 1 }] }, true));
+		expect(chunks.length).toBeGreaterThanOrEqual(2);
+		expect(chunks.length).toBeLessThanOrEqual(16);
+		for (const chunk of chunks) expect(promptBytes(chunk)).toBeLessThanOrEqual(LIMIT);
+		expect(slices.join("")).toBe(body);
+	});
+
+	it("fits an exact 16-chunk ASCII request ending in a slash", () => {
+		const body = "a".repeat(2_876_571) + "/";
+		expect(Buffer.byteLength(body)).toBe(2_876_572);
+		const { chunks, slices } = chunkSlices(buildPromptParts({ messages: [{ role: "user", content: body, timestamp: 1 }] }, true));
+		expect(chunks.length).toBe(16);
+		for (const chunk of chunks) expect(promptBytes(chunk)).toBeLessThanOrEqual(LIMIT);
+		expect(slices.join("")).toBe(body);
+	});
+
+	it("fits an exact 16-chunk request when a chunk starts with a slash needing neutralization", () => {
+		const body = "a".repeat(179_789) + "/" + "b".repeat(2_696_779);
+		expect(Buffer.byteLength(body)).toBe(2_876_569);
+		const started = performance.now();
+		const { chunks, slices } = chunkSlices(buildPromptParts({ messages: [{ role: "user", content: body, timestamp: 1 }] }, true));
+		expect(performance.now() - started).toBeLessThan(1_000);
+		expect(chunks.length).toBeGreaterThanOrEqual(2);
+		expect(chunks.length).toBeLessThanOrEqual(16);
+		for (const chunk of chunks) expect(promptBytes(chunk)).toBeLessThanOrEqual(LIMIT);
+		expect(slices.join("").replaceAll("\u200B", "")).toBe(body);
+	});
+
+	it("neutralizes slash commands exposed by tail truncation before budgeting", () => {
+		const context = toolContext("x".repeat(1_000) + "/plan " + "z".repeat(179_348));
+		context.messages[0] = { role: "user", content: "R".repeat(359_000), timestamp: 1 };
+		const parts = buildPromptParts(context, true);
+		const chunks = [...parts.stagedPrompts, parts.prompt];
+		expect(chunks.length).toBeGreaterThanOrEqual(2);
+		const firstResource = resourceText(chunks[0]![0]);
+		expect(firstResource).toContain("## Tool result (read id=call-1)");
+		expect(neutralizeSlashCommands(firstResource)).toBe(firstResource);
+		expect(Buffer.byteLength(neutralizeSlashCommands(firstResource), "utf8")).toBe(Buffer.byteLength(firstResource, "utf8"));
+		for (const chunk of chunks) expect(promptBytes(chunk)).toBeLessThanOrEqual(LIMIT);
+	});
+
+	it("neutralizes slash commands in the context resource on both the fast and chunked paths", () => {
+		const fast = buildPromptParts({
+			systemPrompt: "/plan keep rules",
+			messages: [{ role: "user", content: "hello", timestamp: 1 }],
+		}, true);
+		expect(resourceText(fast.prompt[0])).toContain("# Pi session instructions\n\n\u200B/plan keep rules");
+
+		const instructions = `/plan keep rules\n${"/logout rule line\n".repeat(2_000)}`;
+		const chunked = buildPromptParts({
+			systemPrompt: instructions,
+			tools: [],
+			messages: [{ role: "user", content: "Q".repeat(300_000), timestamp: 1 }],
+		}, true);
+		const { chunks } = chunkSlices(chunked);
+		expect(chunks.length).toBeGreaterThanOrEqual(2);
+		for (const chunk of chunks) expect(promptBytes(chunk)).toBeLessThanOrEqual(LIMIT);
+		const firstResource = resourceText(chunks[0]![0]);
+		expect(firstResource).toContain("\u200B/plan");
+		expect(firstResource).toContain("\u200B/logout");
+		expect(firstResource).not.toMatch(/(^|[\s\x1c-\x1f\x85])\/(?:plan|usage|logout)(?:[\s\x1c-\x1f\x85]|$)/iu);
 	});
 });
 
