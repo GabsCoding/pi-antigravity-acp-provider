@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { readBundledRuntimeManifest, latestManifestRelease } from "../src/acp/runtime-manifest.js";
@@ -8,6 +10,7 @@ import {
 	adoptLegacyCurrentRelease,
 	ensureAntigravityAcpReady,
 	isExpectedRuntimeIdentity,
+	platformKey,
 	repairRuntimeExecutablePermissions,
 	validateRuntimeArchiveEntries,
 	updateAntigravityAcpRuntime,
@@ -259,6 +262,113 @@ describe("managed runtime readiness", () => {
 			expect(fs.statSync(harness).mode & 0o777).toBe(0o755);
 		},
 	);
+});
+
+describe("damaged managed release", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+		for (const module of ["unzipper", "../src/acp/connection.js", "../src/acp/runtime-manifest.js"]) vi.doUnmock(module);
+		vi.resetModules();
+	});
+
+	const version = "9.9.9";
+	const windows = process.platform === "win32";
+	const binaryName = windows ? "agy_acp_server.exe" : "agy_acp_server.par";
+	const harnessName = windows ? "localharness_external.exe" : "localharness_external";
+	const payloads = { [binaryName]: "server", [harnessName]: "helper" };
+
+	/** Real install flow over a fake download, archive reader, and ACP handshake. */
+	async function loadSetupWithDamagedRelease(damaged: Record<string, string>) {
+		const home = temporaryDirectory();
+		const body = "archive bytes";
+		const archiveSha256 = createHash("sha256").update(body).digest("hex");
+		const archive = `https://dl.google.com/agy-extensions/releases/test/agy-acp-server-${version}.zip`;
+		const asset = {
+			archive,
+			archiveSha256,
+			archiveBytes: body.length,
+			binaryName,
+			binaryBytes: payloads[binaryName]!.length,
+			harnessName,
+			harnessBytes: payloads[harnessName]!.length,
+			args: [],
+		};
+		const key = platformKey();
+		const versions = path.join(home, ".local", "opt", "agy-acp", "versions");
+		const destination = path.join(versions, archiveSha256);
+		fs.mkdirSync(destination, { recursive: true });
+		const record = { version, platform: key, ...asset };
+		for (const [name, content] of Object.entries({ ...damaged, "install-integrity.json": JSON.stringify(record) })) {
+			fs.writeFileSync(path.join(destination, name), content, { mode: 0o755 });
+		}
+
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		vi.stubEnv("AGY_ACP_BIN", "");
+		vi.stubEnv("PATH", "");
+		vi.stubEnv("PI_CODING_AGENT_DIR", temporaryDirectory());
+		vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+			if (url === archive) return new Response(body);
+			if (url.endsWith("/agent.json")) {
+				return new Response(JSON.stringify({ version, distribution: { binary: { [key]: { archive } } } }));
+			}
+			throw new Error("offline");
+		}));
+		vi.resetModules();
+		vi.doMock("../src/acp/runtime-manifest.js", async (importOriginal) => ({
+			...(await importOriginal<typeof import("../src/acp/runtime-manifest.js")>()),
+			readBundledRuntimeManifest: () => ({ releases: [{ version, platforms: { [key]: asset } }] }),
+		}));
+		vi.doMock("unzipper", () => ({
+			Open: {
+				file: async () => ({
+					files: Object.entries(payloads).map(([name, content]) => ({
+						type: "File",
+						path: name,
+						compressionMethod: 0,
+						uncompressedSize: content.length,
+						stream: () => Readable.from([content]),
+					})),
+				}),
+			},
+		}));
+		vi.doMock("../src/acp/connection.js", () => ({
+			AntigravityAcpConnection: class {
+				initialize = async () => ({ protocolVersion: 1, agentInfo: { name: "antigravity-acp", version } });
+				close = async () => undefined;
+			},
+		}));
+		return { setup: await import("../src/acp/setup.js"), versions, destination };
+	}
+
+	it.each([
+		["truncated binary", { [binaryName]: "ser", [harnessName]: "helper" }],
+		["missing harness", { [binaryName]: "server" }],
+	])("replaces a release with a %s", async (_kind, damaged) => {
+		const { setup, versions, destination } = await loadSetupWithDamagedRelease(damaged);
+		await expect(setup.updateAntigravityAcpRuntime()).resolves.toMatchObject({ version, changed: true });
+		for (const [name, content] of Object.entries(payloads)) {
+			expect(fs.readFileSync(path.join(destination, name), "utf8")).toBe(content);
+		}
+		expect(fs.readdirSync(versions)).toEqual([path.basename(destination)]);
+		expect(setup.inspectRuntimeSetup()).toMatchObject({ installed: true, installedVersion: version });
+	});
+
+	it("puts the damaged release back when publishing its replacement fails", async () => {
+		const { setup, versions, destination } = await loadSetupWithDamagedRelease({ [binaryName]: "ser" });
+		const rename = fs.renameSync;
+		const publish = vi.fn();
+		vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+			if (to === destination && path.basename(String(from)) === "runtime") {
+				publish(fs.existsSync(destination));
+				throw Object.assign(new Error("publish failed"), { code: "EPERM" });
+			}
+			rename(from, to);
+		});
+		await expect(setup.updateAntigravityAcpRuntime()).rejects.toThrow();
+		expect(publish).toHaveBeenCalledExactlyOnceWith(false);
+		expect(fs.readFileSync(path.join(destination, binaryName), "utf8")).toBe("ser");
+		expect(fs.readdirSync(versions)).toEqual([path.basename(destination)]);
+	});
 });
 
 function temporaryDirectory(): string {

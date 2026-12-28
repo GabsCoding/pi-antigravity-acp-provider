@@ -30,6 +30,12 @@ describe("quotaExhaustion", () => {
 		expect(quotaExhaustion(`\n${notice()}\n`, now)).toEqual({});
 	});
 
+	it.each(["\r\n", "\r"])("parses a notice with %j line endings", (eol) => {
+		const text = notice(" Your limit will reset on Oct 2, 2026 14:00 UTC.");
+		expect(quotaExhaustion(text.replaceAll("\n", eol), now)).toEqual({ resetAt: "2026-10-02T14:00:00.000Z" });
+		expect(quotaExhaustion(`Partial reply\n${text}`.replaceAll("\n", eol), now)).toEqual({ resetAt: "2026-10-02T14:00:00.000Z" });
+	});
+
 	it("ignores other text", () => {
 		expect(quotaExhaustion("Hello", now)).toBeUndefined();
 		expect(quotaExhaustion("Usage Limit Reached", now)).toBeUndefined();

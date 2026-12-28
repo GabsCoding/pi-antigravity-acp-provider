@@ -26,7 +26,7 @@ function canonicalJson(value) {
 	if (value && typeof value === "object") {
 		return `{${Object.entries(value)
 			.filter(([, child]) => child !== undefined)
-			.sort(([left], [right]) => left.localeCompare(right))
+			.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
 			.map(([key, child]) => `${JSON.stringify(key)}:${canonicalJson(child)}`)
 			.join(",")}}`;
 	}

@@ -9,7 +9,7 @@ const NOTICE = new RegExp(
 );
 
 export function quotaExhaustion(text: string, now = Date.now()): { resetAt?: string } | undefined {
-	const match = NOTICE.exec(text.trim());
+	const match = NOTICE.exec(text.replace(/\r\n?/gu, "\n").trim());
 	if (!match) return undefined;
 	const [, relative, month, day, year, hours, minutes] = match;
 	if (relative) {

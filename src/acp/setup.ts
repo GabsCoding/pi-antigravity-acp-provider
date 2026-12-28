@@ -367,10 +367,28 @@ async function installRelease(
 		fs.writeFileSync(path.join(runtime, "install-integrity.json"), `${JSON.stringify(record, null, 2)}\n`, {
 			mode: 0o600,
 		});
+		// rename cannot replace a non-empty directory, so move a damaged release aside first.
+		let quarantined: string | undefined;
+		if (fs.existsSync(destination) && !isInstalledRelease(destination, release)) {
+			quarantined = path.join(versions, `.corrupt-${process.pid}-${Math.random().toString(36).slice(2)}`);
+			fs.renameSync(destination, quarantined);
+		}
 		try {
 			fs.renameSync(runtime, destination);
 		} catch (error) {
-			if (!isInstalledRelease(destination, release)) throw error;
+			if (!isInstalledRelease(destination, release)) {
+				try {
+					if (quarantined) fs.renameSync(quarantined, destination);
+				} catch {
+					// Best effort: report the publish failure, not the failed restore.
+				}
+				throw error;
+			}
+		}
+		try {
+			if (quarantined) fs.rmSync(quarantined, { recursive: true, force: true });
+		} catch {
+			// The repaired release is already published; a locked leftover must not fail the install.
 		}
 	} finally {
 		fs.rmSync(staging, { recursive: true, force: true });

@@ -35,6 +35,11 @@ describe("parseUsageQuota", () => {
 		});
 	});
 
+	it.each(["\r\n", "\r"])("reads a reply with %j line endings", (eol) => {
+		const lf = reply.replace(/\r\n?/gu, "\n");
+		expect(parseUsageQuota(lf.replaceAll("\n", eol), now)).toEqual(parseUsageQuota(lf, now));
+	});
+
 	it("keeps a group without active limits and buckets without a reset", () => {
 		const text = unavailable(
 			"- **Gemini Models**\n  - **Daily Cap:** 50% remaining\n- **Other**\n  - No active bucket limits",

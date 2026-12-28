@@ -96,10 +96,19 @@ describe("Antigravity auth health", () => {
 });
 
 describe("resolveAntigravityAcpLaunch", () => {
-	function makeExecutable(directory: string): string {
+	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+	afterEach(() => {
+		Object.defineProperty(process, "platform", platform);
+	});
+
+	function stubPlatform(value: NodeJS.Platform): void {
+		Object.defineProperty(process, "platform", { ...platform, value });
+	}
+
+	function makeExecutable(directory: string, name = "agy_acp_server.par", content = "#!/bin/sh\n"): string {
 		fs.mkdirSync(directory, { recursive: true });
-		const file = path.join(directory, "agy_acp_server.par");
-		fs.writeFileSync(file, "#!/bin/sh\n");
+		const file = path.join(directory, name);
+		fs.writeFileSync(file, content);
 		fs.chmodSync(file, 0o755);
 		return file;
 	}
@@ -121,6 +130,41 @@ describe("resolveAntigravityAcpLaunch", () => {
 		vi.stubEnv("AGY_ACP_BIN", "");
 		vi.stubEnv("PATH", bin);
 		expect(resolveAntigravityAcpLaunch()).toEqual({ command: file, args: [], source: "path" });
+	});
+
+	it("resolves the Windows executable from an absolute PATH entry only", () => {
+		stubPlatform("win32");
+		const bin = root();
+		const file = makeExecutable(bin, "agy_acp_server.exe", "MZ");
+		vi.spyOn(os, "homedir").mockReturnValue(root());
+		vi.stubEnv("AGY_ACP_BIN", "");
+		vi.stubEnv("PATH", bin);
+		expect(resolveAntigravityAcpLaunch()).toEqual({ command: file, args: [], source: "path" });
+		vi.stubEnv("PATH", path.relative(process.cwd(), bin));
+		expect(() => resolveAntigravityAcpLaunch()).toThrow("Google Antigravity ACP server is not installed");
+	});
+
+	it("resolves the Windows executable from the user bin directory", () => {
+		stubPlatform("win32");
+		const home = root();
+		const file = makeExecutable(path.join(home, ".local", "bin"), "agy_acp_server.exe", "MZ");
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		vi.stubEnv("AGY_ACP_BIN", "");
+		vi.stubEnv("PATH", "");
+		expect(resolveAntigravityAcpLaunch()).toEqual({ command: file, args: [], source: "user-bin" });
+	});
+
+	it.each([
+		["native payload", "\x7fELF", ["--uid="]],
+		["script wrapper", "#!/bin/sh\n", []],
+	])("normalizes a Linux user-bin %s", (_kind, content, args) => {
+		stubPlatform("linux");
+		const home = root();
+		const file = makeExecutable(path.join(home, ".local", "bin"), "agy_acp_server.par", content);
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		vi.stubEnv("AGY_ACP_BIN", "");
+		vi.stubEnv("PATH", "");
+		expect(resolveAntigravityAcpLaunch()).toEqual({ command: file, args, source: "user-bin" });
 	});
 });
 

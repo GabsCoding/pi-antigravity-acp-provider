@@ -94,7 +94,8 @@ export function canonicalJson(value: unknown): string {
 	if (value && typeof value === "object") {
 		return `{${Object.entries(value as Record<string, unknown>)
 			.filter(([, child]) => child !== undefined)
-			.sort(([left], [right]) => left.localeCompare(right))
+			// Code-unit order: signed bytes must not depend on the host locale.
+			.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
 			.map(([key, child]) => `${JSON.stringify(key)}:${canonicalJson(child)}`)
 			.join(",")}}`;
 	}

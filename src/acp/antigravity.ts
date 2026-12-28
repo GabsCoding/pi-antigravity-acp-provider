@@ -25,13 +25,14 @@ export function resolveAntigravityAcpLaunch(): AntigravityLaunch {
 		if (executable(managed)) return directOrWrapper(managed, "managed");
 	}
 
-	const userBin = path.join(os.homedir(), ".local", "bin", "agy_acp_server.par");
-	if (executable(userBin)) return { command: userBin, args: [], source: "user-bin" };
+	const binaryName = process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par";
+	const userBin = path.join(os.homedir(), ".local", "bin", binaryName);
+	if (executable(userBin)) return directOrWrapper(userBin, "user-bin");
 
 	for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
 		// Only use absolute PATH entries: a relative entry could be hijacked by the workspace.
 		if (!directory || !path.isAbsolute(directory)) continue;
-		const candidate = path.join(directory, "agy_acp_server.par");
+		const candidate = path.join(directory, binaryName);
 		if (executable(candidate)) return directOrWrapper(candidate, "path");
 	}
 

@@ -1,9 +1,15 @@
+import { execFileSync } from "node:child_process";
+import { generateKeyPairSync, verify } from "node:crypto";
 import fs from "node:fs";
-import { describe, expect, it } from "vitest";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	archiveNameMatchesVersion,
 	BUNDLED_RUNTIME_MANIFEST,
+	canonicalJson,
 	compareRuntimeVersions,
 	latestManifestRelease,
 	parseTrustedRuntimeManifest,
@@ -45,6 +51,49 @@ describe("signed Antigravity runtime manifest", () => {
 		expect(compareRuntimeVersions("1.1.1", "1.1.1")).toBe(0);
 		expect(compareRuntimeVersions("1.0.9", "1.1.0")).toBe(-1);
 		expect(() => compareRuntimeVersions("latest", "1.1.0")).toThrow("Invalid Antigravity ACP version");
+	});
+});
+
+describe("canonical manifest JSON", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it.each(["cs-CZ", "da-DK"])("does not depend on %s collation", (locale) => {
+		const localeCompare = String.prototype.localeCompare;
+		vi.spyOn(String.prototype, "localeCompare").mockImplementation(function (this: string, other: string) {
+			return localeCompare.call(this, other, locale);
+		});
+		// Czech sorts "ch" after "h"; Danish sorts "aa" after "z".
+		expect(canonicalJson({ args: 1, archive: 2, z: 3, aa: 4, B: 5 })).toBe('{"B":5,"aa":4,"archive":2,"args":1,"z":3}');
+		expect(readBundledRuntimeManifest().releases.length).toBeGreaterThan(0);
+	});
+
+	it("signs the same canonical bytes under Czech collation", () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-manifest-"));
+		try {
+			const manifestPath = path.join(directory, "runtime-manifest.json");
+			const keyPath = path.join(directory, "key.pem");
+			const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+			fs.copyFileSync(BUNDLED_RUNTIME_MANIFEST, manifestPath);
+			fs.writeFileSync(keyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
+			const collation =
+				'const c = String.prototype.localeCompare; String.prototype.localeCompare = function (o) { return c.call(this, o, "cs-CZ"); };';
+			execFileSync(
+				process.execPath,
+				[
+					"--import",
+					`data:text/javascript,${encodeURIComponent(collation)}`,
+					fileURLToPath(new URL("../scripts/sign-runtime-manifest.mjs", import.meta.url)),
+					manifestPath,
+				],
+				{ env: { ...process.env, ACP_RUNTIME_MANIFEST_PRIVATE_KEY_PATH: keyPath } },
+			);
+			const { signature, ...payload } = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { signature: string };
+			expect(verify(null, Buffer.from(canonicalJson(payload)), publicKey, Buffer.from(signature, "base64"))).toBe(true);
+		} finally {
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
 	});
 });
 
