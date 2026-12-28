@@ -56,6 +56,8 @@ process.once("SIGTERM", () => shutdown("SIGTERM", 0));
 process.once("SIGINT", () => shutdown("SIGINT", 0));
 process.once("SIGHUP", () => shutdown("SIGHUP", 0));
 process.once("exit", () => {
+	// First check: the direct agent has not exited, whether or not shutdown began.
+	// Second check: the agent may be gone, but shutdown left group members alive.
 	if (agent.exitCode === null && agent.signalCode === null) signalAgent("SIGKILL");
 	if (shuttingDown && agentGroupAlive()) signalAgent("SIGKILL");
 });
@@ -74,6 +76,8 @@ agent.once("exit", (code, signal) => {
 		// The direct agent exited, but grandchildren in its detached process
 		// group may still be alive (for example after ignoring SIGTERM). Keep
 		// the hard-kill timer armed so shutdown escalates to SIGKILL.
+		// It is always still pending here: shutdown() arms it synchronously, and
+		// its callback calls process.exit(), so no agent exit event can follow it.
 		return;
 	}
 	if (hardKillTimer) clearTimeout(hardKillTimer);

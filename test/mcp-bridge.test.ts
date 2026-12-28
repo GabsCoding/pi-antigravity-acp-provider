@@ -594,6 +594,27 @@ describe("native RDD gentle review tools over eager pi-bridge", () => {
 		}
 	});
 
+	it.each([false, true])("returns host denials and rejections of review calls to the caller (restricted=%s)", async (restricted) => {
+		const denial = { content: [{ type: "text" as const, text: "Review consent declined by the user" }], isError: true };
+		const onCall = vi.fn<(invocation: PiToolInvocation) => Promise<typeof denial>>()
+			.mockResolvedValueOnce(denial)
+			.mockRejectedValueOnce(new Error("Review consent prompt was cancelled"));
+		const bridge = new PiMcpBridge({ tools: reviewTools, onCall, restricted });
+		const server = (await bridge.startAll())[0]!;
+		if (!("url" in server)) throw new Error("missing pi-bridge descriptor");
+		const client = await connect(server, "review-tools-denied");
+		try {
+			const call = { name: "pi_gentle_review", arguments: { operation: "start" } };
+			expect(await client.callTool(call)).toEqual(denial);
+			await expect(client.callTool(call)).rejects.toThrow("Review consent prompt was cancelled");
+			// Each refusal is final: the bridge must not retry the host behind the user's back.
+			expect(onCall).toHaveBeenCalledTimes(2);
+		} finally {
+			await client.close();
+			await bridge.close();
+		}
+	});
+
 	it("exposes and dispatches all four review tools eagerly in restricted full-delegation mode", async () => {
 		const mutatingTools: Tool[] = ["write", "edit", "bash", "bash_background", "powershell", "codemode"].map((name) => ({
 			name, description: `mutating ${name}`, parameters: Type.Object({}),

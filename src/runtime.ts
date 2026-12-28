@@ -269,6 +269,10 @@ export class AntigravityRuntime {
 		const profile = nativeProfile(resolveConfigPath(), context ? trustedInstructions(context) : undefined);
 		if (this.nativeCliPath !== undefined) return profile;
 		// Standalone runtime has no native CLI directory/provisioning flags; enforce only its policy fields.
+		// The directory fields are inert placeholders, not paths. `dir: undefined` and `provision: false`
+		// make every provisioning guard skip this profile, and resolveNativeAgy(), which turns them into
+		// CLI flags, only runs with a native CLI path. `appDataDir` is "" only because NativeProfile
+		// requires a string; provisionProfile() would reject it rather than write to a wrong folder.
 		return {
 			mode: profile.mode,
 			restricted: profile.restricted,
@@ -281,6 +285,10 @@ export class AntigravityRuntime {
 
 	private profileKey(profile: NativeProfile | undefined): string | undefined {
 		if (this.nativeCliPath !== undefined) return nativeProfileKey(profile);
+		// Bindings are replaced when this key changes. Standalone sessions are keyed only while isolation
+		// is active, so entering or leaving it rotates the binding. Do not always call nativeProfileKey()
+		// here: it includes `mode`, so an unrestricted default <-> organic switch, which changes no
+		// enforced policy, would start dropping warm standalone sessions.
 		return profile && (profile.restricted || profile.forbidSkipPermissions) ? nativeProfileKey(profile) : undefined;
 	}
 

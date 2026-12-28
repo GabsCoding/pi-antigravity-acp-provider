@@ -94,6 +94,8 @@ export class AntigravityAcpConnection {
 		if (!(options.nativeWorkflows ?? nativeWorkflows)) disabled.add("run_workflow");
 		const filteredEnabledTools = enabledTools?.filter((name) => !disabled.has(name));
 		this.sessionToolMetadata = { antigravity: {
+			// undefined omits the key (default Antigravity tools); any array, including [], is an
+			// explicit allowlist, so an empty one allows no Antigravity built-in tools.
 			...(filteredEnabledTools !== undefined ? { enabledTools: filteredEnabledTools } : {}),
 			disabledTools: [...disabled],
 		} };
@@ -588,6 +590,12 @@ function classifyError(error: unknown): Error {
 	return new Error(redact(String(error)));
 }
 
+/**
+ * Builds a fresh Error carrying only the name, numeric code and redacted message. The upstream
+ * RequestError's raw `message`, `data` and `stack` can contain unredacted authorization material,
+ * and anything that logs or serializes the error follows `cause`. Do not replace
+ * `cause: sanitizedCause(...)` with `cause: error`.
+ */
 function sanitizedCause(error: unknown, code: number, message: string): Error {
 	const cause: Error & { code?: number } = new Error(redact(message));
 	if (error instanceof Error && error.name) cause.name = error.name;

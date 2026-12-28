@@ -1505,6 +1505,58 @@ describe("conversation-first context spillover", () => {
 	});
 });
 
+describe("review tool host authority", () => {
+	it.each(["denial", "cancellation"] as const)("returns a host %s of gentle_review to the MCP caller even in yolo", async (outcome) => {
+		const { runtime, entries } = setup();
+		const reviewTools: Tool[] = [{ name: "gentle_review", description: "Review", parameters: Type.Object({ operation: Type.String() }) }];
+		const controller = new AbortController();
+		const options = { sessionId: "review-authority", apiKey: "test-key", signal: controller.signal };
+		const messages = [user("hang")];
+		const client = new Client({ name: "review-authority", version: "1" }, { capabilities: {} });
+		try {
+			// The fake agent holds the prompt open while this client makes the agent's bridge call.
+			const firstSlice = drain(runtime.stream(model, { tools: reviewTools, messages }, options));
+			await vi.waitFor(() => expect(entries().some((entry) => entry.method === "session/prompt")).toBe(true), { timeout: 3000 });
+			const sessionNew = entries().find((entry) => entry.method === "session/new") as unknown as {
+				params: { mcpServers: Array<{ url: string; headers: Array<{ name: string; value: string }> }> };
+			};
+			const server = sessionNew.params.mcpServers[0]!;
+			const headers = Object.fromEntries(server.headers.map(({ name, value }) => [name, value]));
+			const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } });
+			await client.connect(transport as Parameters<typeof client.connect>[0]);
+			const settled = vi.fn();
+			const review = client.callTool({ name: "pi_gentle_review", arguments: { operation: "start" } });
+			void review.then(settled, settled);
+
+			const first = await firstSlice;
+			expect(first.stopReason).toBe("toolUse");
+			const call = first.content.find((block) => block.type === "toolCall");
+			if (call?.type !== "toolCall") throw new Error("missing review call");
+			expect(call).toMatchObject({ name: "gentle_review", arguments: { operation: "start" } });
+			// Pi has not decided yet, so the caller must still be waiting.
+			expect(settled).not.toHaveBeenCalled();
+
+			if (outcome === "cancellation") {
+				controller.abort();
+				expect(await review).toEqual({
+					content: [{ type: "text", text: "Pi turn was aborted before returning the tool result" }], isError: true,
+				});
+				return;
+			}
+			const content = [{ type: "text" as const, text: "Review consent declined by the user" }];
+			const secondSlice = drain(runtime.stream(model, { tools: reviewTools, messages: [...messages, first,
+				{ role: "toolResult", toolCallId: call.id, toolName: call.name, content, isError: true, timestamp: 2 },
+			] }, options));
+			expect(await review).toEqual({ content, isError: true });
+			controller.abort();
+			await secondSlice;
+		} finally {
+			controller.abort();
+			await client.close();
+		}
+	});
+});
+
 describe("tool projection diagnostics", () => {
 	it("reports tools omitted during projection", async () => {
 		const { runtime } = setup();

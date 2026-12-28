@@ -94,13 +94,12 @@ describe("fail-closed configuration", () => {
 	});
 
 	it.each([
-		["malformed JSON", '{"permissions":"default"'],
-		["non-object JSON", '["yolo"]'],
-	])("refuses to overwrite corrupt config on save (%s)", (_label, content) => {
+		["malformed JSON", '{"permissions":"default"', "invalid JSON"],
+		["non-object JSON", '["yolo"]', "expected a JSON object"],
+	])("refuses to overwrite corrupt config on save (%s)", (_label, content, reason) => {
 		const file = configFile();
 		fs.writeFileSync(file, content);
-		expect(() => savePermissionMode("yolo", file)).toThrow(/corrupt config file/);
-		expect(() => savePermissionMode("yolo", file)).toThrow(file);
+		expect(() => savePermissionMode("yolo", file)).toThrow(`Refusing to overwrite corrupt config file ${file}: ${reason}.`);
 		expect(fs.readFileSync(file, "utf8")).toBe(content);
 	});
 
@@ -112,7 +111,7 @@ describe("fail-closed configuration", () => {
 			fs.chmodSync(file, 0o000);
 			try {
 				expect(loadConfig(file)).toEqual(restrictiveDefaults);
-				expect(() => savePermissionMode("yolo", file)).toThrow(/corrupt config file/);
+				expect(() => savePermissionMode("yolo", file)).toThrow(`Refusing to overwrite corrupt config file ${file}: file is unreadable (EACCES).`);
 			} finally {
 				fs.chmodSync(file, 0o600);
 			}

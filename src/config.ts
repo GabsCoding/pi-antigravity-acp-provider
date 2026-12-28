@@ -65,31 +65,41 @@ export const LEGACY_GEMINI_CONFIG_PATH = resolveLegacyGeminiConfigPath();
 type ConfigFileState =
 	| { status: "missing" }
 	| { status: "ok"; value: Record<string, unknown> }
-	| { status: "corrupt" };
+	| { status: "corrupt"; reason: string };
 
+/** Single classification of the config file, shared by the load (fail closed) and save (refuse to overwrite) paths. */
 function inspectConfigFile(file: string): ConfigFileState {
 	let raw: string;
 	try {
 		raw = fs.readFileSync(file, "utf8");
 	} catch (error) {
 		if (isMissingFileError(error)) return { status: "missing" };
-		return { status: "corrupt" };
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		return { status: "corrupt", reason: `file is unreadable${code ? ` (${code})` : ""}` };
 	}
+	let parsed: unknown;
 	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-			return { status: "ok", value: parsed as Record<string, unknown> };
-		}
+		parsed = JSON.parse(raw);
 	} catch {
-		// Malformed JSON is handled as a corrupt config below.
+		return { status: "corrupt", reason: "invalid JSON" };
 	}
-	return { status: "corrupt" };
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return { status: "corrupt", reason: "expected a JSON object" };
+	}
+	return { status: "ok", value: parsed as Record<string, unknown> };
 }
 
 function isMissingFileError(error: unknown): boolean {
 	return typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
+/**
+ * Policy for a config file that exists but cannot be read or parsed. It is deliberately stricter
+ * than the missing-file defaults in `loadConfig` (`permissions: "yolo"`, no `readonly` or
+ * `orchestratorMode`): a missing file means the user set no policy, while a corrupt one may have
+ * held restrictions we can no longer see. Do not align these values with the README's missing-file
+ * defaults; that would let a damaged file silently grant full permissions.
+ */
 function failClosedConfig(): AntigravityAcpConfig {
 	return {
 		permissions: "default",
@@ -159,22 +169,9 @@ export function resolveNativeCliPath(file = resolveConfigPath()): string | undef
 }
 
 function assertExistingConfigWritable(file: string): void {
-	let raw: string;
-	try {
-		raw = fs.readFileSync(file, "utf8");
-	} catch (error) {
-		if (isMissingFileError(error)) return;
-		const code = (error as NodeJS.ErrnoException | undefined)?.code;
-		throw new Error(`Refusing to overwrite corrupt config file ${file}: file is unreadable${code ? ` (${code})` : ""}.`);
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(raw);
-	} catch {
-		throw new Error(`Refusing to overwrite corrupt config file ${file}: invalid JSON.`);
-	}
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-		throw new Error(`Refusing to overwrite corrupt config file ${file}: expected a JSON object.`);
+	const state = inspectConfigFile(file);
+	if (state.status === "corrupt") {
+		throw new Error(`Refusing to overwrite corrupt config file ${file}: ${state.reason}.`);
 	}
 }
 

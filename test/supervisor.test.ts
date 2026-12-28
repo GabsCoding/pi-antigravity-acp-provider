@@ -584,6 +584,72 @@ describe.skipIf(process.platform === "win32")("parent-death supervisor", () => {
 		}
 	}, 10_000);
 
+	it.each([
+		{ name: "agent ignores SIGTERM until the hard kill", onTerm: "() => {}" },
+		{ name: "agent exits on SIGTERM before the hard kill", onTerm: "() => process.exit(0)" },
+	])("exits non-zero with stdin still open and a lingering grandchild: $name", async ({ onTerm }) => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-acp-hard-kill-"));
+		const pidFile = path.join(directory, "pids.json");
+		const readyFile = path.join(directory, "grandchild-ready");
+		const agentScript = `
+			import { spawn } from "node:child_process";
+			import fs from "node:fs";
+			process.on("SIGTERM", ${onTerm});
+			process.stdout.on("error", () => {});
+			const grandchildScript = [
+				'import fs from "node:fs";',
+				'process.on("SIGTERM", () => {});',
+				'fs.writeFileSync(process.env.READY_FILE, "ready");',
+				'setInterval(() => {}, 1000);',
+			].join(" ");
+			const grandchild = spawn(process.execPath, [
+				"--input-type=module",
+				"-e",
+				grandchildScript,
+			], { stdio: "ignore", detached: false });
+			fs.writeFileSync(process.env.PID_FILE, JSON.stringify({ agent: process.pid, grandchild: grandchild.pid }));
+			setInterval(() => process.stdout.write("tick\\n"), 10);
+		`;
+		const supervisor = spawn(
+			process.execPath,
+			[resolveSupervisorEntry(), "--command", process.execPath, "--input-type=module", "-e", agentScript],
+			{
+				stdio: ["pipe", "pipe", "ignore"],
+				env: { ...process.env, PID_FILE: pidFile, READY_FILE: readyFile },
+			},
+		);
+		if (!supervisor.pid) throw new Error("supervisor did not start");
+		cleanupPids.add(supervisor.pid);
+		try {
+			await waitForFileContent(readyFile, 4_000);
+			const pids = JSON.parse(await waitForFileContent(pidFile, 4_000)) as {
+				agent: number;
+				grandchild: number;
+			};
+			cleanupPids.add(pids.agent);
+			cleanupPids.add(pids.grandchild);
+			const exited = new Promise<number | null>((resolve) => supervisor.once("exit", resolve));
+			// EPIPE requests shutdown with exit code 1. The supervisor's stdin is
+			// deliberately never ended, so it cannot be what lets it exit.
+			supervisor.stdout.destroy();
+			const exitCode = await Promise.race([
+				exited,
+				delay(3_000).then(() => {
+					throw new Error("supervisor hung with stdin open");
+				}),
+			]);
+			cleanupPids.delete(supervisor.pid);
+			expect(exitCode).toBe(1);
+			await waitUntilGone([pids.agent, pids.grandchild], 1_000);
+			expect(isAlive(pids.agent)).toBe(false);
+			expect(isAlive(pids.grandchild)).toBe(false);
+			cleanupPids.delete(pids.agent);
+			cleanupPids.delete(pids.grandchild);
+		} finally {
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	}, 10_000);
+
 	it("kills the Gemini process group after an abrupt parent death", async () => {
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-acp-watchdog-"));
 		const pidFile = path.join(directory, "pids.json");
