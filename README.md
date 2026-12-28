@@ -10,7 +10,7 @@ A [Pi](https://github.com/earendil-works/pi) provider for **Google Antigravity**
 - **Live `orchestratorMode: "auto"`** — resolves the active Gentle Shell profile on every turn, switching between `organic`, `full-delegation`, and `default` behavior without restarting or forking Gentle Shell.
 - **Eager/lazy MCP split** — `pi-bridge` packs priority Pi tools eagerly up to `48 KB`; additional tools move to the lazy `pi-ext` server and are discovered on demand.
 - **Deferred async subagent delivery** — `subagent_run` is forced to background mode over MCP, and `ask_antigravity` background results are delivered back into the session when they settle.
-- **Lossless mid-session context continuity** — a conversation-first `180,000`-byte ACP prompt budget bounds the outgoing payload while keeping Pi's own transcript 100% lossless, using best-effort `0o600` indexed Markdown spillover files when prompt budget allows, without mutating or auto-compacting Pi's transcript.
+- **Lossless mid-session context continuity** — a conversation-first `180,000`-byte ACP prompt budget bounds the outgoing payload while keeping Pi's own transcript 100% lossless, using best-effort `0o600` indexed Markdown spillover files when prompt budget allows, without mutating or auto-compacting Pi's transcript. Oversized requests (`> 180 KB`), including Pi compaction prompts (`/compact`, overflow compaction, and `/tree` branch summarization), are split into sequential official-ACP UTF-8 chunks (up to `16` chunks, `<= 180,000` bytes each) instead of being rejected or truncated.
 - **Full-delegation coordinator isolation** — isolated `--gemini-dir` profile, provisioned `settings.json`, restricted MCP tool projection, and suppressed permission-skip flags.
 
 ## Architecture
@@ -60,25 +60,68 @@ flowchart LR
 - **Split MCP Bridge:** eager `pi-bridge` tools stay within `48 KB`; overflow and external MCP tools load lazily from `pi-ext`.
 - **Antigravity ACP:** the connection streams JSON-RPC to the official Antigravity CLI with isolated `--gemini-dir` profiles.
 
-## Quick Start (Gentle Shell: Terminal & GPUI)
+## Quick Start (Gentle Shell & Pi)
 
-1. **Install and log in with the unmodified official `agy` CLI.** Tested baseline: `agy 1.6.4`. Use the official CLI login; this provider does not extract credentials or modify the binary.
-2. **Install this fork in Pi / Gentle Shell** from Git:
-
-   ```bash
-   pi install git+https://github.com/GabsCoding/pi-antigravity-acp-provider
-   ```
-
-   Or run from a local clone:
+1. **Install and log in with the unmodified official `agy` CLI.** Tested baseline: `agy 1.6.4`. Use the official CLI login; this provider does not extract credentials or modify the binary. Verify the absolute CLI path and keep the output for `nativeCliPath`:
 
    ```bash
-   git clone https://github.com/GabsCoding/pi-antigravity-acp-provider.git
-   cd pi-antigravity-acp-provider
-   npm install
-   pi --no-extensions -e ./extensions/index.ts
+   command -v agy
    ```
 
-3. **Point to your `agy` CLI and enable `auto` orchestration.** Set `nativeCliPath` in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (default `~/.pi/agent/antigravity-acp-provider/config.json`):
+2. **Install this fork pinned to branch `main-gentle-shell`.** Pi's git source syntax is `git:github.com/<owner>/<repo>@<ref>`; pinning the branch keeps you on the Gentle Shell fork instead of upstream `main`.
+
+   - **Gentle Shell:** target the Gentle Shell agent dir explicitly:
+
+     ```bash
+     PI_CODING_AGENT_DIR=~/.gentle-shell/agent pi install git:github.com/GabsCoding/pi-antigravity-acp-provider@main-gentle-shell
+     ```
+
+     Alternatively, register the package in `~/.gentle-shell/agent/settings.json`:
+
+     ```json
+     {
+       "packages": [
+         "git:github.com/GabsCoding/pi-antigravity-acp-provider@main-gentle-shell"
+       ]
+     }
+     ```
+
+   - **Vanilla Pi:** standard personal install (written to `~/.pi/agent/settings.json`):
+
+     ```bash
+     pi install git:github.com/GabsCoding/pi-antigravity-acp-provider@main-gentle-shell
+     ```
+
+   - **Local clone:** clone the fork branch and install its dependencies:
+
+     ```bash
+     git clone -b main-gentle-shell https://github.com/GabsCoding/pi-antigravity-acp-provider.git
+     cd pi-antigravity-acp-provider
+     npm install
+     ```
+
+     Then add the absolute clone path to `packages` in `~/.gentle-shell/agent/settings.json` (Gentle Shell) or `~/.pi/agent/settings.json` (vanilla Pi):
+
+     ```json
+     {
+       "packages": [
+         "/absolute/path/to/pi-antigravity-acp-provider"
+       ]
+     }
+     ```
+
+     For an ephemeral one-off test without registering the package, run from the clone:
+
+     ```bash
+     pi --no-extensions -e ./extensions/index.ts
+     ```
+
+   Use `pi list` to confirm the configured package.
+
+3. **Point to your `agy` CLI and enable `auto` orchestration.** Edit the provider `config.json` for your host and set `nativeCliPath` to the absolute path from `command -v agy`:
+
+   - Gentle Shell: `~/.gentle-shell/agent/antigravity-acp-provider/config.json`
+   - Vanilla Pi: `~/.pi/agent/antigravity-acp-provider/config.json`
 
    ```json
    {
@@ -87,15 +130,25 @@ flowchart LR
    }
    ```
 
-   Alternatively, override with `AGY_ACP_CLI`:
+   Create the `antigravity-acp-provider` directory first if it does not exist yet. Alternatively, override with `AGY_ACP_CLI`:
 
    ```bash
    AGY_ACP_CLI="$(command -v agy)" pi
    ```
 
-   Then run `/antigravity-acp orchestrator auto` in Pi and select an `antigravity-acp-cli` model in `/model`.
+   `nativeCliPath` and `AGY_ACP_CLI` must be the absolute path to an executable `agy` CLI; an invalid path fails instead of falling back to another runtime or account. When neither is set, the provider uses the standalone managed ACP runtime.
 
-`nativeCliPath` and `AGY_ACP_CLI` must be the absolute path to an executable `agy` CLI; an invalid path fails instead of falling back to another runtime or account. When neither is set, the provider uses the standalone managed ACP runtime.
+4. **Restart Gentle Shell / Pi and verify.** Run `/antigravity-acp setup` (or `/antigravity-acp doctor`) to verify auth and refresh discovered `antigravity-acp-cli` models, then pick an `antigravity-acp-cli` model in `/model`. You can also set the mode interactively with `/antigravity-acp orchestrator auto`.
+
+   For Pi auto-compaction, keep `"compaction": { "enabled": true }` in the host `settings.json` (`~/.gentle-shell/agent/settings.json` for Gentle Shell, `~/.pi/agent/settings.json` for vanilla Pi; Pi's default is `true`):
+
+   ```json
+   {
+     "compaction": {
+       "enabled": true
+     }
+   }
+   ```
 
 > **Permission default:** `permissions` defaults to `"yolo"` for upstream parity, which allows Antigravity-native commands and edits without confirmation. Opt into per-action confirmations with `/antigravity-acp permissions default` or `"permissions": "default"` in `config.json`. `full-delegation` automatically suppresses `--dangerously-skip-permissions`.
 
@@ -129,7 +182,7 @@ Type `/antigravity-acp ` in Pi for subcommand completion. Running `/antigravity-
 
 ## Configuration
 
-Settings live in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (default Pi agent dir: `~/.pi/agent`). Saved ACP session bindings live beside it in `sessions.json`; utility sessions use `utility-cwd/` beside the config so discovery, quota, and auth do not write into your workspace.
+Settings live in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` — `~/.gentle-shell/agent/antigravity-acp-provider/config.json` for Gentle Shell, or `~/.pi/agent/antigravity-acp-provider/config.json` for vanilla Pi. Saved ACP session bindings live beside it in `sessions.json`; utility sessions use `utility-cwd/` beside the config so discovery, quota, and auth do not write into your workspace.
 
 | Key | Default | Description |
 | --- | --- | --- |
@@ -257,7 +310,7 @@ A background run lives and dies with the Pi session. `/new`, `/fork`, `/resume`,
 - **Rate limits and quota errors:** Account quota exhaustion and persistent HTTP 429 `RESOURCE_EXHAUSTED` retry loops (beyond 2 retries or 15 seconds of announced retry delay) fail with a `quota` error starting with `Antigravity quota exceeded` so Pi does not auto-retry them.
 - **Refused and over-long prompts:** After a quota error or Antigravity's plain-text context overflow reply (`The input token count exceeds the maximum number of tokens allowed (…)`), the ACP session and its saved record are discarded, so the next turn rebuilds from Pi history instead of appending the same request to the server-side session again. The overflow reply fails the turn as `Antigravity context overflow: …`, which Pi recognizes as a context overflow and compacts.
 - **Slash commands in prompts:** Leading slashes (and `/plan`, `/usage`, `/logout`) are prefixed with an invisible `U+200B` so the ACP server passes them to the model as text rather than intercepting them.
-- **System instructions and context budget:** Instructions, history, and the current request share a `180,000`-byte UTF-8 prompt budget. Only history is trimmed; a prompt that cannot fit the instructions and request intact is rejected. Active tool-loop entries stay pinned to preserve turn coherence, but oversized pinned tool bodies can still be truncated to stay within the budget. Older history is allocated newest-first, with the earliest user goal kept only as a head anchor capped at `4,096` bytes (or skipped when the newest entries and omission marker need the remaining budget). When history is compacted or omitted, older entries are written best-effort to a `0o600` indexed Markdown spillover file under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/context-spill/` only after verifying that the notice for the real path fits in the remaining prompt budget; otherwise no spillover file is written, and the prompt points the model to the file for exact details only when the notice fits. Pi's own transcript stays 100% lossless and is never mutated or auto-compacted by this step; only the outgoing ACP payload is bounded. Mid-turn instruction changes complete the active prompt and force a fresh session on the next turn.
+- **System instructions and context budget:** Instructions, history, and the current request share a `180,000`-byte UTF-8 prompt budget. Only history is trimmed; system instructions are never truncated. When instructions plus the current user request exceed `180,000` bytes (for example a large user prompt, or Pi's `/compact`, overflow compaction, or `/tree` branch summarization), only the current user request is split into sequential official-ACP `session/prompt` chunks on the same active session instead of being rejected or truncated. Chunking is lossless UTF-8 (newline boundaries when possible, never inside a code point or UTF-16 surrogate pair) with up to `16` chunks (`MAX_STAGED_CHUNKS`), each `<= 180,000` UTF-8 bytes including headers, footers, slash-command neutralization, and chunk-1 `contextResource` (instructions plus bounded prior history and pinned active tool history when they fit). Intermediate chunks instruct Antigravity to reply only `OK`; attached images travel once on the final chunk, which asks for the answer from parts `1-N`. Oversized or framing-starved instructions, active tool history that cannot fit chunk 1, or a request needing more than `16` chunks still fail with `invalid_input`. Active tool-loop entries stay pinned to preserve turn coherence, but oversized pinned tool bodies can still be truncated to stay within the budget. Older history is allocated newest-first, with the earliest user goal kept only as a head anchor capped at `4,096` bytes (or skipped when the newest entries and omission marker need the remaining budget). When history is compacted or omitted, older entries are written best-effort to a `0o600` indexed Markdown spillover file under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/context-spill/` only after verifying that the notice for the real path fits in the remaining prompt budget; otherwise no spillover file is written, and the prompt points the model to the file for exact details only when the notice fits. Pi's own transcript stays 100% lossless and is never mutated or auto-compacted by this step; only the outgoing ACP payload is bounded. Mid-turn instruction changes complete the active prompt and force a fresh session on the next turn.
 - **Split-turn compaction:** Mid-turn compaction rotates a stale ACP session and delivers the continuation as an `external-delta` context resource instead of appending to stale server-side history.
 - **Warm session invalidation:** Bindings invalidate when mode, model, tool fingerprint, instruction prefix, or history no longer matches; failed mode changes close the affected session rather than reusing unverified state.
 
