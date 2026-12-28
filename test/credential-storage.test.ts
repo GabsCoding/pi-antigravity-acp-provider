@@ -13,6 +13,7 @@ import {
 
 const roots: string[] = [];
 afterEach(() => {
+	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -34,11 +35,11 @@ function homeWithToken(): string {
 	const home = temporaryRoot();
 	const directory = path.join(home, "antigravity-acp");
 	fs.mkdirSync(directory, { recursive: true });
-	fs.writeFileSync(path.join(directory, "acp_token.json"), refreshable);
+	fs.writeFileSync(path.join(directory, "acp_token.json"), opaqueToken);
 	return home;
 }
 
-const refreshable = '{"refresh_token":"fixture","client_id":"fixture"}';
+const opaqueToken = "opaque-fixture";
 
 describe("macOS credential storage selection", () => {
 	it("pins the server to the secure file when the keychain entry is absent", () => {
@@ -46,7 +47,7 @@ describe("macOS credential storage selection", () => {
 		const decision = resolveCredentialStorageDecision({
 			env: {},
 			platform: "darwin",
-			tokenPath: tokenPathWith(refreshable),
+			tokenPath: tokenPathWith(opaqueToken),
 			keychainEntry: lookup,
 		});
 		expect(decision.env).toEqual({ [FORCE_FILE_STORAGE_ENV]: "1" });
@@ -54,19 +55,38 @@ describe("macOS credential storage selection", () => {
 		expect(lookup).toHaveBeenCalledWith(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
 	});
 
+	it("pins an unreadable token file without reading its contents", () => {
+		const tokenPath = tokenPathWith(opaqueToken);
+		fs.chmodSync(tokenPath, 0o000);
+		const read = vi.spyOn(fs, "readFileSync");
+		const open = vi.spyOn(fs, "openSync");
+		const decision = resolveCredentialStorageDecision({
+			env: {},
+			platform: "darwin",
+			tokenPath,
+			keychainEntry: () => false,
+		});
+		expect(decision).toEqual({
+			env: { [FORCE_FILE_STORAGE_ENV]: "1" },
+			reason: "missing-keychain-entry",
+		});
+		expect(read).not.toHaveBeenCalled();
+		expect(open).not.toHaveBeenCalled();
+	});
+
 	it("leaves a populated keychain authoritative", () => {
 		const decision = resolveCredentialStorageDecision({
 			env: {},
 			platform: "darwin",
-			tokenPath: tokenPathWith(refreshable),
+			tokenPath: tokenPathWith(opaqueToken),
 			keychainEntry: () => true,
 		});
 		expect(decision.env).toEqual({});
 		expect(decision.reason).toBe("keychain-entry-present");
 	});
 
-	it("never probes the keychain without a refreshable token file to reuse", () => {
-		for (const content of [undefined, "not-json", '{"refresh_token":""}', '{"client_id":"fixture"}']) {
+	it("never probes the keychain without a non-empty token file", () => {
+		for (const content of [undefined, ""]) {
 			const lookup = vi.fn(() => false);
 			const decision = resolveCredentialStorageDecision({
 				env: {},
@@ -75,7 +95,7 @@ describe("macOS credential storage selection", () => {
 				keychainEntry: lookup,
 			});
 			expect(decision.env).toEqual({});
-			expect(decision.reason).toBe("no-refreshable-token-file");
+			expect(decision.reason).toBe("no-token-file");
 			expect(lookup).not.toHaveBeenCalled();
 		}
 	});
@@ -85,7 +105,7 @@ describe("macOS credential storage selection", () => {
 		const decision = resolveCredentialStorageDecision({
 			env: {},
 			platform: "linux",
-			tokenPath: tokenPathWith(refreshable),
+			tokenPath: tokenPathWith(opaqueToken),
 			keychainEntry: lookup,
 		});
 		expect(decision).toEqual({ env: {}, reason: "not-darwin" });
@@ -98,7 +118,7 @@ describe("macOS credential storage selection", () => {
 			const decision = resolveCredentialStorageDecision({
 				env: { [FORCE_FILE_STORAGE_ENV]: value },
 				platform: "darwin",
-				tokenPath: tokenPathWith(refreshable),
+				tokenPath: tokenPathWith(opaqueToken),
 				keychainEntry: lookup,
 			});
 			expect(decision).toEqual({ env: {}, reason: "explicit-override" });
@@ -110,7 +130,7 @@ describe("macOS credential storage selection", () => {
 		const source: NodeJS.ProcessEnv = { TERM: "xterm-256color", PATH: "/usr/bin" };
 		const result = applyCredentialStorageEnvironment(source, {
 			platform: "darwin",
-			tokenPath: tokenPathWith(refreshable),
+			tokenPath: tokenPathWith(opaqueToken),
 			keychainEntry: () => false,
 		});
 		expect(result[FORCE_FILE_STORAGE_ENV]).toBe("1");
@@ -144,11 +164,11 @@ describe("child environment resolution", () => {
 			platform: "darwin",
 			keychainEntry: lookup,
 		});
-		expect(decision).toEqual({ env: {}, reason: "no-refreshable-token-file" });
+		expect(decision).toEqual({ env: {}, reason: "no-token-file" });
 		expect(lookup).not.toHaveBeenCalled();
 	});
 
-	it("ignores a parent-only API key when the child has a refreshable token", () => {
+	it("ignores a parent-only API key when the child has a token file", () => {
 		vi.stubEnv("GEMINI_HOME", temporaryRoot());
 		vi.stubEnv("GEMINI_API_KEY", "parent-key");
 		const decision = resolveCredentialStorageDecision({
@@ -166,7 +186,7 @@ describe("child environment resolution", () => {
 			platform: "darwin",
 			keychainEntry: lookup,
 		});
-		expect(decision).toEqual({ env: {}, reason: "no-refreshable-token-file" });
+		expect(decision).toEqual({ env: {}, reason: "no-token-file" });
 		expect(lookup).not.toHaveBeenCalled();
 	});
 
@@ -175,7 +195,7 @@ describe("child environment resolution", () => {
 		const childHome = temporaryRoot();
 		const store = path.join(childHome, ".gemini", "antigravity-acp");
 		fs.mkdirSync(store, { recursive: true });
-		fs.writeFileSync(path.join(store, "acp_token.json"), refreshable);
+		fs.writeFileSync(path.join(store, "acp_token.json"), opaqueToken);
 		const decision = resolveCredentialStorageDecision({
 			env: { HOME: childHome },
 			platform: "darwin",

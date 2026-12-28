@@ -31,22 +31,58 @@ describe("Antigravity auth health", () => {
 		expect(inspectAntigravityAuth(directory).status).toBe("configured-not-authenticated");
 	});
 
-	it("recognizes a structurally refreshable token and clears it", () => {
+	it("recognizes a present token file and clears it", () => {
 		const directory = root();
 		const settings = '{"auth":{"type":"oauth-personal"},"other":true}';
 		fs.writeFileSync(path.join(directory, "settings.json"), settings);
 		fs.writeFileSync(path.join(directory, "acp_token.json"), '{"refresh_token":"secret"}');
-		expect(inspectAntigravityAuth(directory).status).toBe("oauth-refreshable");
+		expect(inspectAntigravityAuth(directory).status).toBe("oauth-present");
 		clearAntigravityCredentials(directory);
 		clearAntigravityCredentials(directory);
 		expect(inspectAntigravityAuth(directory).status).toBe("configured-not-authenticated");
 		expect(fs.readFileSync(path.join(directory, "settings.json"), "utf8")).toBe(settings);
 	});
 
-	it("reports corrupt token files", () => {
+	it("detects an opaque, unreadable token file without opening it", () => {
 		const directory = root();
-		fs.writeFileSync(path.join(directory, "acp_token.json"), "not-json");
-		expect(inspectAntigravityAuth(directory).status).toBe("corrupt");
+		const tokenPath = path.join(directory, "acp_token.json");
+		fs.writeFileSync(path.join(directory, "settings.json"), '{"auth":{"type":"oauth-personal"}}');
+		fs.writeFileSync(tokenPath, "not-json");
+		fs.chmodSync(tokenPath, 0o000);
+		const read = vi.spyOn(fs, "readFileSync");
+		const open = vi.spyOn(fs, "openSync");
+		expect(inspectAntigravityAuth(directory, {})).toEqual({
+			status: "oauth-present",
+			authType: "oauth-personal",
+			tokenFile: true,
+			settingsFile: true,
+		});
+		expect(read.mock.calls.map(([file]) => file)).toEqual([path.join(directory, "settings.json")]);
+		expect(open).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["empty file", (tokenPath: string) => fs.writeFileSync(tokenPath, "")],
+		["directory", (tokenPath: string) => fs.mkdirSync(tokenPath)],
+	])("does not treat a token path that is an %s as present", (_kind, create) => {
+		const directory = root();
+		create(path.join(directory, "acp_token.json"));
+		expect(inspectAntigravityAuth(directory, {})).toEqual({
+			status: "missing",
+			tokenFile: false,
+			settingsFile: false,
+		});
+		fs.writeFileSync(path.join(directory, "settings.json"), '{"auth":{"type":"oauth-personal"}}');
+		expect(inspectAntigravityAuth(directory, {})).toMatchObject({
+			status: "configured-not-authenticated",
+			tokenFile: false,
+		});
+	});
+
+	it("reports malformed settings as corrupt", () => {
+		const directory = root();
+		fs.writeFileSync(path.join(directory, "settings.json"), "not-json");
+		expect(inspectAntigravityAuth(directory, {}).status).toBe("corrupt");
 	});
 
 	it("follows an explicit GEMINI_HOME to the relocated token", () => {
@@ -58,7 +94,7 @@ describe("Antigravity auth health", () => {
 		process.env.GEMINI_HOME = home;
 		try {
 			expect(resolveAntigravityAcpDirectory()).toBe(acp);
-			expect(inspectAntigravityAuth().status).toBe("oauth-refreshable");
+			expect(inspectAntigravityAuth().status).toBe("oauth-present");
 		} finally {
 			if (previous === undefined) delete process.env.GEMINI_HOME;
 			else process.env.GEMINI_HOME = previous;
@@ -91,7 +127,7 @@ describe("Antigravity auth health", () => {
 		const directory = root();
 		fs.writeFileSync(path.join(directory, "acp_token.json"), '{"refresh_token":"secret"}');
 		expect(inspectAntigravityAuth(directory, { GEMINI_API_KEY: "child-key" }).status).toBe("api-key-env");
-		expect(inspectAntigravityAuth(directory, {}).status).toBe("oauth-refreshable");
+		expect(inspectAntigravityAuth(directory, {}).status).toBe("oauth-present");
 	});
 });
 

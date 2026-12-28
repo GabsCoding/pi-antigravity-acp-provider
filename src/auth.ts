@@ -13,7 +13,7 @@ export function isGoogleLoginMarker(value: string): boolean {
 }
 
 export function hasSavedGoogleLogin(): boolean {
-	return inspectAntigravityAuth(providerAcpDirectory(), {}).status === "oauth-refreshable";
+	return inspectAntigravityAuth(providerAcpDirectory(), {}).status === "oauth-present";
 }
 
 export function credentialIdentity(apiKey: string | undefined): string {

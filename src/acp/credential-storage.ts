@@ -36,7 +36,7 @@ const KEYCHAIN_LOOKUP_TIMEOUT_MS = 3_000;
 export type CredentialStorageReason =
 	| "explicit-override"
 	| "not-darwin"
-	| "no-refreshable-token-file"
+	| "no-token-file"
 	| "keychain-entry-present"
 	| "missing-keychain-entry";
 
@@ -68,14 +68,16 @@ function defaultKeychainLookup(service: string, account: string): boolean {
 }
 
 /** The server prefers the login keychain on macOS and falls back to the secure
- * file only when that keychain is unusable. A plaintext token file that the
+ * file only when that keychain is unusable. A token file that the
  * keychain does not mirror is therefore invisible to the server: every new
  * server process reports "Credentials missing or invalid", runs interactive
  * Google consent, and can exceed the session-setup deadline. Pin the server to
  * the backend this provider inspects only in that specific mismatch.
  *
  * `options.env` is the environment of the child the decision applies to, which
- * can differ from this process's; the token file and API key are read from it. */
+ * can differ from this process's; the store location and API key come from it.
+ * The token file is only checked for presence (a non-empty regular file, via
+ * filesystem metadata); its contents are never read. */
 export function resolveCredentialStorageDecision(
 	options: CredentialStorageOptions = {},
 ): CredentialStorageDecision {
@@ -86,8 +88,8 @@ export function resolveCredentialStorageDecision(
 	if (platform !== "darwin") return { env: {}, reason: "not-darwin" };
 
 	const tokenPath = options.tokenPath ?? path.join(resolveAntigravityAcpDirectory(env), "acp_token.json");
-	if (inspectAntigravityAuth(path.dirname(tokenPath), env).status !== "oauth-refreshable") {
-		return { env: {}, reason: "no-refreshable-token-file" };
+	if (inspectAntigravityAuth(path.dirname(tokenPath), env).status !== "oauth-present") {
+		return { env: {}, reason: "no-token-file" };
 	}
 
 	const lookup = options.keychainEntry ?? defaultKeychainLookup;
@@ -123,8 +125,8 @@ export function describeCredentialStorage(options: CredentialStorageOptions = {}
 			return `macOS keychain (expected: keychain entry ${KEYCHAIN_SERVICE}/${KEYCHAIN_ACCOUNT} is present)`;
 		case "explicit-override":
 			return `${FORCE_FILE_STORAGE_ENV} set by the user`;
-		case "no-refreshable-token-file":
-			return "server default (expected: no refreshable token file to reuse)";
+		case "no-token-file":
+			return "server default (expected: no non-empty token file present)";
 		default:
 			return "server default (secure file)";
 	}

@@ -229,11 +229,11 @@ describe("applyDefaultTlsEnvironment", () => {
 
 	it("pins the spawned child to the secure-file credential backend when the keychain entry is missing", async () => {
 		// Integration check for the real spawn path: the macOS default is the
-		// login keychain, so a refreshable token file the keychain does not
+		// login keychain, so a token file the keychain does not
 		// mirror would otherwise trigger interactive consent in every process.
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-credential-"));
 		const tokenPath = path.join(directory, "acp_token.json");
-		await fs.writeFile(tokenPath, '{"refresh_token":"fixture"}');
+		await fs.writeFile(tokenPath, "opaque-fixture");
 		const baseEnv: NodeJS.ProcessEnv = { ...process.env };
 		delete baseEnv.AGY_ACP_FORCE_FILE_STORAGE;
 		const child = new AntigravityProcess({
@@ -257,7 +257,7 @@ describe("applyDefaultTlsEnvironment", () => {
 	it("leaves the child credential backend untouched for a populated keychain", async () => {
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-credential-"));
 		const tokenPath = path.join(directory, "acp_token.json");
-		await fs.writeFile(tokenPath, '{"refresh_token":"fixture"}');
+		await fs.writeFile(tokenPath, "opaque-fixture");
 		const baseEnv: NodeJS.ProcessEnv = { ...process.env };
 		delete baseEnv.AGY_ACP_FORCE_FILE_STORAGE;
 		const child = new AntigravityProcess({
@@ -284,7 +284,7 @@ describe("applyDefaultTlsEnvironment", () => {
 		const childHome = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-child-home-"));
 		const acpDirectory = path.join(childHome, "antigravity-acp");
 		await fs.mkdir(acpDirectory, { recursive: true });
-		await fs.writeFile(path.join(acpDirectory, "acp_token.json"), '{"refresh_token":"fixture"}');
+		await fs.writeFile(path.join(acpDirectory, "acp_token.json"), "opaque-fixture");
 		const parentHome = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-parent-home-"));
 		vi.stubEnv("GEMINI_HOME", parentHome);
 		const baseEnv: NodeJS.ProcessEnv = { ...process.env, GEMINI_HOME: childHome };

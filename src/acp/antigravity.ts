@@ -44,7 +44,7 @@ export function resolveAntigravityAcpLaunch(): AntigravityLaunch {
 
 export type AntigravityAuthStatus =
 	| "api-key-env"
-	| "oauth-refreshable"
+	| "oauth-present"
 	| "configured-not-authenticated"
 	| "corrupt"
 	| "missing";
@@ -86,8 +86,9 @@ export function removeConversation(sessionId: string, directory = resolveAntigra
 	}
 }
 
-/** Structural local health only. A network probe is required to call an OAuth
- * token valid; secret values are never returned or logged. `env` is the
+/** Local presence check only. The token file belongs to Antigravity: it is
+ * detected through filesystem metadata and never opened, so `oauth-present`
+ * says nothing about whether the login is still valid. `env` is the
  * environment whose credentials are inspected, not necessarily this process's. */
 export function inspectAntigravityAuth(
 	directory = resolveAntigravityAcpDirectory(),
@@ -95,7 +96,7 @@ export function inspectAntigravityAuth(
 ): AntigravityAuthHealth {
 	const tokenPath = path.join(directory, "acp_token.json");
 	const settingsPath = path.join(directory, "settings.json");
-	const tokenFile = regularFile(tokenPath);
+	const tokenFile = nonEmptyRegularFile(tokenPath);
 	const settingsFile = regularFile(settingsPath);
 	let authType: string | undefined;
 	if (settingsFile) {
@@ -110,15 +111,7 @@ export function inspectAntigravityAuth(
 	}
 	if (env.GEMINI_API_KEY) return { status: "api-key-env", authType: "gemini-api-key", tokenFile, settingsFile };
 	if (tokenFile) {
-		try {
-			const token = JSON.parse(fs.readFileSync(tokenPath, "utf8")) as { refresh_token?: unknown };
-			if (typeof token.refresh_token === "string" && token.refresh_token.length > 0) {
-				return { status: "oauth-refreshable", authType: authType ?? "oauth-personal", tokenFile, settingsFile };
-			}
-			return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
-		} catch {
-			return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
-		}
+		return { status: "oauth-present", authType: authType ?? "oauth-personal", tokenFile, settingsFile };
 	}
 	if (authType) return { status: "configured-not-authenticated", authType, tokenFile, settingsFile };
 	return { status: "missing", tokenFile, settingsFile };
@@ -155,6 +148,15 @@ function executable(file: string): boolean {
 function regularFile(file: string): boolean {
 	try {
 		return fs.statSync(file).isFile();
+	} catch {
+		return false;
+	}
+}
+
+function nonEmptyRegularFile(file: string): boolean {
+	try {
+		const stat = fs.statSync(file);
+		return stat.isFile() && stat.size > 0;
 	} catch {
 		return false;
 	}
