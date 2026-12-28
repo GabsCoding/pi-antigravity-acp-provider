@@ -63,6 +63,17 @@ function brainRoot(): string {
 	return path.join(resolveAgyStateRoot(), "brain");
 }
 
+function isSafeConversationId(id: string): boolean {
+	return (
+		id.length > 0 &&
+		id !== "." &&
+		!id.includes("..") &&
+		!id.includes("/") &&
+		!id.includes("\\") &&
+		!id.includes("\0")
+	);
+}
+
 async function statOrUndefined(file: string) {
 	try {
 		return await fs.stat(file);
@@ -96,23 +107,43 @@ export async function listConversationDirs(): Promise<ConversationDir[]> {
 export async function resolveConversationDir(conversationId?: string): Promise<ConversationDir | undefined> {
 	const trimmed = conversationId?.trim();
 	if (trimmed) {
-		const dir = path.join(brainRoot(), trimmed);
+		if (!isSafeConversationId(trimmed)) return undefined;
+		const root = brainRoot();
+		const dir = path.join(root, trimmed);
 		const stat = await statOrUndefined(dir);
 		if (!stat?.isDirectory()) return undefined;
+		if (!(await isContained(dir, root))) return undefined;
 		return { id: trimmed, dir, modifiedMs: stat.mtimeMs };
 	}
-	const [newest] = await listConversationDirs();
-	return newest;
+	const realRoot = await realpathOrUndefined(brainRoot());
+	if (!realRoot) return undefined;
+	for (const candidate of await listConversationDirs()) {
+		const realCandidate = await realpathOrUndefined(candidate.dir);
+		if (realCandidate && isPathInside(realCandidate, realRoot)) return candidate;
+	}
+	return undefined;
 }
 
 function mediaFor(file: string): string {
 	return MEDIA_BY_EXTENSION[path.extname(file).toLowerCase()] ?? "application/octet-stream";
 }
 
+function isPathInside(candidate: string, root: string): boolean {
+	return candidate === root || candidate.startsWith(`${root}${path.sep}`);
+}
+
+async function realpathOrUndefined(target: string): Promise<string | undefined> {
+	try {
+		return await fs.realpath(target);
+	} catch {
+		return undefined;
+	}
+}
+
 async function isContained(candidate: string, root: string): Promise<boolean> {
 	try {
 		const [realCandidate, realRoot] = await Promise.all([fs.realpath(candidate), fs.realpath(root)]);
-		return realCandidate === realRoot || realCandidate.startsWith(`${realRoot}${path.sep}`);
+		return isPathInside(realCandidate, realRoot);
 	} catch {
 		return false;
 	}
@@ -166,7 +197,7 @@ export async function probeLiveness(files: string[]): Promise<Set<string> | unde
 	if (files.length === 0) return new Set();
 	const { spawn } = await import("node:child_process");
 	return new Promise<Set<string> | undefined>((resolve) => {
-		let child;
+		let child: ReturnType<typeof spawn>;
 		try {
 			child = spawn("lsof", ["-nP", "-Fpn", "--", ...files], { stdio: ["ignore", "pipe", "ignore"] });
 		} catch {
@@ -195,8 +226,12 @@ export async function probeLiveness(files: string[]): Promise<Set<string> | unde
 
 /** `task-<N>.log` files across conversations, newest first. */
 export async function listTaskLogs(limit = MAX_TASK_LOGS): Promise<TaskLogEntry[]> {
+	const realStateRoot = await realpathOrUndefined(resolveAgyStateRoot());
+	if (!realStateRoot) return [];
 	const files: { id: number; file: string; bytes: number; modifiedMs: number }[] = [];
 	for (const dir of await taskDirs()) {
+		const realDir = await realpathOrUndefined(dir);
+		if (!realDir || !isPathInside(realDir, realStateRoot)) continue;
 		let names: string[];
 		try {
 			names = await fs.readdir(dir);
@@ -209,6 +244,8 @@ export async function listTaskLogs(limit = MAX_TASK_LOGS): Promise<TaskLogEntry[
 			const file = path.join(dir, name);
 			const stat = await statOrUndefined(file);
 			if (!stat?.isFile()) continue;
+			const realFile = await realpathOrUndefined(file);
+			if (!realFile || !isPathInside(realFile, realStateRoot) || !isPathInside(realFile, realDir)) continue;
 			files.push({ id: Number(match[1]), file, bytes: stat.size, modifiedMs: stat.mtimeMs });
 		}
 	}
@@ -224,9 +261,17 @@ export async function listTaskLogs(limit = MAX_TASK_LOGS): Promise<TaskLogEntry[
 
 /** Last `lines` lines of a task log, capped so a huge log cannot flood a turn. */
 export async function tailTaskLog(id: number, lines = 40, maxBytes = 2048): Promise<string | undefined> {
+	const realStateRoot = await realpathOrUndefined(resolveAgyStateRoot());
+	if (!realStateRoot) return undefined;
 	const logs = await listTaskLogs(MAX_TASK_LOGS);
 	const entry = logs.find((candidate) => candidate.id === id);
 	if (!entry) return undefined;
+	const realDir = await realpathOrUndefined(path.dirname(entry.file));
+	const realFile = await realpathOrUndefined(entry.file);
+	if (!realDir || !realFile) return undefined;
+	if (!isPathInside(realDir, realStateRoot) || !isPathInside(realFile, realStateRoot) || !isPathInside(realFile, realDir)) {
+		return undefined;
+	}
 	let text: string;
 	try {
 		const handle = await fs.open(entry.file, "r");
@@ -249,6 +294,16 @@ export async function tailTaskLog(id: number, lines = 40, maxBytes = 2048): Prom
 /** Open a path with the platform handler. */
 export async function openPath(target: string): Promise<void> {
 	const { spawn } = await import("node:child_process");
-	const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open";
-	spawn(command, [target], { detached: true, stdio: "ignore" }).unref();
+	let command = "xdg-open";
+	if (process.platform === "darwin") command = "open";
+	else if (process.platform === "win32") command = "explorer";
+	try {
+		const child = spawn(command, [target], { detached: true, stdio: "ignore" });
+		child.on("error", () => {
+			// A missing launcher must not surface as an unhandled 'error' event.
+		});
+		child.unref();
+	} catch {
+		// Opening a path is best-effort; let callers keep their existing contract.
+	}
 }

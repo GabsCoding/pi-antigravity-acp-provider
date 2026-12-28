@@ -13,12 +13,35 @@ export function withStoreLock(file: string, update: () => void): void {
 			// The data file may not exist yet (or may have been cleared).
 			// Critical sections are synchronous and short; stale locks from a
 			// killed process are recoverable without deleting a live writer's lock.
-			release = lockSync(file, { realpath: false, stale: 30_000 });
+			release = lockSync(file, {
+				realpath: false,
+				stale: 30_000,
+				// The lock is synchronous and short-lived. Never let an internal timer
+				// throw asynchronously if the lock is disrupted; persistence failures are
+				// bounded and handled by the caller.
+				onCompromised: () => undefined,
+			});
 			break;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ELOCKED" || Date.now() >= deadline) throw error;
 			Atomics.wait(sleeper, 0, 0, 10);
 		}
 	}
-	try { update(); } finally { release(); }
+	let failed = false;
+	try {
+		update();
+	} catch (error) {
+		failed = true;
+		throw error;
+	} finally {
+		if (failed) {
+			try {
+				release();
+			} catch {
+				// Preserve the original callback error.
+			}
+		} else {
+			release();
+		}
+	}
 }

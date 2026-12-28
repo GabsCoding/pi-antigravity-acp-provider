@@ -1524,6 +1524,8 @@ describe("tool projection diagnostics", () => {
 		]);
 		expect(piToolFingerprint(tools)).not.toBe(piToolFingerprint([{ ...tools[0]!, description: "changed" }]));
 		expect(piToolFingerprint(tools)).not.toBe(piToolFingerprint([...tools, { name: "bad", description: "bad", parameters: Type.String() }]));
+		expect(piToolFingerprint(tools, true)).not.toBe(piToolFingerprint(tools, false));
+		expect(piToolFingerprint([], true)).not.toBe(piToolFingerprint([], false));
 	});
 });
 
@@ -2354,6 +2356,117 @@ describe("live orchestrator auto profile switching", () => {
 		expect(runtime.getPermissionMode()).toBe("yolo");
 		expect(organic.permissionMode).toBe("yolo");
 	});
+
+	it("rotates organic and full-delegation bindings under default permissions", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "acp-default-live-switch-")));
+		roots.push(root);
+		vi.stubEnv("HOME", root);
+		vi.stubEnv("PI_CODING_AGENT_DIR", path.join(root, "pi"));
+		vi.stubEnv("GENTLE_PI_CONFIG_HOME", path.join(root, "gentle-ai"));
+		vi.stubEnv("GENTLE_SHELL_CONFIG_HOME", path.join(root, "gentle-shell"));
+		vi.stubEnv("GENTLE_PI_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+		vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+		vi.stubEnv("AGY_ACP_APP_DATA_DIR", undefined);
+		vi.stubEnv("AGY_ACP_FORCE_FILE_STORAGE", undefined);
+		vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+		vi.stubEnv("AGY_ACP_CLI", process.execPath);
+		saveOrchestratorMode("auto");
+		savePermissionMode("default");
+
+		const log = path.join(root, "calls.jsonl");
+		fs.writeFileSync(log, "");
+		const nativeLaunches: Array<{ command: string; args: string[] } | undefined> = [];
+		const runtime = new AntigravityRuntime((options) => {
+			nativeLaunches.push(options.nativeCli);
+			return new AntigravityAcpConnection({
+				...options,
+				command: process.execPath,
+				args: [fakeAgent, "modern-meta"],
+				env: { ...options.env, FAKE_AGENT_LOG_FILE: log },
+			});
+		}, "default");
+		runtimes.push(runtime);
+		const sessionNews = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
+			method: string;
+			params?: { mcpServers?: Array<{ type: string; name: string; url: string; headers: Array<{ name: string; value: string }> }> };
+		}).filter((entry) => entry.method === "session/new");
+		const listCatalog = async (index: number, name: string): Promise<string[]> => {
+			const mcpServers = sessionNews()[index]?.params?.mcpServers ?? [];
+			const server = mcpServers.find((candidate) => candidate.name === name && candidate.type === "http");
+			if (!server) throw new Error(`missing ${name} server for binding ${index}`);
+			const client = new Client({ name: `runtime-default-${name}-test`, version: "1" }, { capabilities: {} });
+			const headers = Object.fromEntries(server.headers.map(({ name: headerName, value }) => [headerName, value]));
+			const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } });
+			try {
+				await client.connect(transport as Parameters<typeof client.connect>[0]);
+				return (await client.listTools()).tools.map((tool) => tool.name);
+			} finally {
+				await client.close();
+			}
+		};
+
+		const sessionId = "default-live-switch";
+		const messages: Context["messages"] = [user("hello")];
+		const send = async (systemPrompt: string) => {
+			const reply = await drain(runtime.stream(model, { systemPrompt, tools: bridgeTools, messages: [...messages] }, { sessionId }));
+			expect(reply.stopReason).toBe("stop");
+			messages.push(reply, user(`next ${messages.length}`, messages.length + 1));
+			return reply;
+		};
+
+		await send(organicMarker);
+		expect(nativeLaunches).toHaveLength(1);
+		expect(nativeLaunches[0]?.args).not.toContain("--gemini-dir");
+		let snapshot = await runtime.snapshot();
+		expect(snapshot.processes[0]).toMatchObject({ confirmedPermissionMode: "default", omittedTools: [] });
+		expect(await listCatalog(0, "pi-bridge")).toEqual(allBridgeTools);
+
+		await send(fullMarker);
+		expect(nativeLaunches).toHaveLength(2);
+		expect(nativeLaunches[1]?.args).toContain("--gemini-dir");
+		snapshot = await runtime.snapshot();
+		expect(snapshot.processes[0]).toMatchObject({ confirmedPermissionMode: "default", omittedTools: mutatingOmissions });
+		expect(await listCatalog(1, "pi-bridge")).toEqual(["pi_read", "pi_subagent_run"]);
+		const fullCatalog = [...await listCatalog(1, "pi-bridge"), ...(sessionNews()[1]?.params?.mcpServers?.some((server) => server.name === "pi-ext") ? await listCatalog(1, "pi-ext") : [])];
+		for (const mutating of ["pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_codemode"]) {
+			expect(fullCatalog).not.toContain(mutating);
+		}
+
+		await send(organicMarker);
+		expect(nativeLaunches).toHaveLength(3);
+		expect(nativeLaunches[2]?.args).not.toContain("--gemini-dir");
+		snapshot = await runtime.snapshot();
+		expect(snapshot.processes[0]).toMatchObject({ confirmedPermissionMode: "default", omittedTools: [] });
+		expect(await listCatalog(2, "pi-bridge")).toEqual(allBridgeTools);
+	});
+});
+
+describe("post-turn session persistence", () => {
+	it("keeps a completed turn successful with a fresh leftover sessions lock", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-fresh-lock-"));
+		roots.push(root);
+		const file = path.join(root, "sessions.json");
+		const store = new AcpSessionStore(file);
+		const { runtime } = setup("modern-meta", "default", store);
+		const first = await turn(runtime, [user("hello")]);
+		expect(first.stopReason).toBe("stop");
+		const savedAfterFirst = store.get("safety");
+		expect(savedAfterFirst).toBeDefined();
+
+		const lock = `${file}.lock`;
+		fs.mkdirSync(lock);
+		const fresh = new Date();
+		fs.utimesSync(lock, fresh, fresh);
+		const second = await turn(runtime, [user("hello"), first, user("next", 2)]);
+		expect(second.stopReason).toBe("stop");
+		expect(second.errorMessage).toBeUndefined();
+
+		fs.rmSync(lock, { recursive: true, force: true });
+		const third = await turn(runtime, [user("hello"), first, user("next", 2), second, user("again", 3)]);
+		expect(third.stopReason).toBe("stop");
+		expect(store.get("safety")?.messageCount).toBe(5);
+	}, 20_000);
 });
 
 describe("deferred follow-up limits", () => {

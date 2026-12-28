@@ -102,6 +102,7 @@ interface Binding {
 	readonly instanceId: string;
 	credentialId: string;
 	profile: NativeProfile | undefined;
+	profileKey: string | undefined;
 	cwd: string;
 	connection: AntigravityAcpConnection;
 	initialize: InitializeResponse;
@@ -751,10 +752,13 @@ export class AntigravityRuntime {
 			let binding = await this.getBinding(key, model, acpModelId, apiKey, writer, context, options.signal);
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			let effectiveMode = this.effectivePermissionMode(this.resolveProfile(context));
+			const activeProfile = this.resolveProfile(context);
+			const activeProfileKey = nativeProfileKey(activeProfile);
+			let effectiveMode = this.effectivePermissionMode(activeProfile);
 			// Check before continuation early returns as well as before fresh prompts.
-			if (binding.mode !== effectiveMode || this.confirmedMode(binding) !== effectiveMode ||
-				binding.toolFingerprint !== piToolFingerprint(tools)) {
+			if (binding.mode !== effectiveMode || binding.profileKey !== activeProfileKey ||
+				this.confirmedMode(binding) !== effectiveMode ||
+				binding.toolFingerprint !== piToolFingerprint(tools, activeProfile?.restricted === true)) {
 				await this.invalidateBinding(binding);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, apiKey, writer, context, options.signal);
@@ -865,11 +869,13 @@ export class AntigravityRuntime {
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				// A queued caller may hold an obsolete binding after shutdown/mode changes.
 				binding = await this.getBinding(key, model, acpModelId, apiKey, writer, context, options.signal);
-				effectiveMode = this.effectivePermissionMode(this.resolveProfile(context));
+				const activeProfile = this.resolveProfile(context);
+				effectiveMode = this.effectivePermissionMode(activeProfile);
 				if (
 					binding.needsReconstruction || binding.mode !== effectiveMode ||
+					binding.profileKey !== nativeProfileKey(activeProfile) ||
 					this.confirmedMode(binding) !== effectiveMode ||
-					binding.toolFingerprint !== piToolFingerprint(tools) ||
+					binding.toolFingerprint !== piToolFingerprint(tools, activeProfile?.restricted === true) ||
 					context.messages.length < binding.messageCount ||
 					messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
 						binding.historyFingerprint
@@ -924,8 +930,10 @@ export class AntigravityRuntime {
 				);
 				await this.modeChanges;
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				effectiveMode = this.effectivePermissionMode(this.resolveProfile(context));
-				if (binding.mode !== effectiveMode || this.confirmedMode(binding) !== effectiveMode) {
+				const promptProfile = this.resolveProfile(context);
+				effectiveMode = this.effectivePermissionMode(promptProfile);
+				if (binding.mode !== effectiveMode || binding.profileKey !== nativeProfileKey(promptProfile) ||
+					this.confirmedMode(binding) !== effectiveMode) {
 					await this.invalidateBinding(binding);
 					throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
 				}
@@ -1179,6 +1187,7 @@ export class AntigravityRuntime {
 		signal?: AbortSignal,
 	): Promise<Binding> {
 		const profile = this.resolveProfile(context);
+		const profileKey = nativeProfileKey(profile);
 		const epoch = this.bindingEpoch;
 		const sessionEpoch = this.sessionEpoch(key);
 		this.trackSessionProfile(key, profile);
@@ -1190,7 +1199,7 @@ export class AntigravityRuntime {
 			const existing = this.bindings.get(key);
 			if (!existing) break;
 			const resolved = await existing;
-			if (resolved.credentialId !== credentialId) {
+			if (resolved.credentialId !== credentialId || resolved.profileKey !== profileKey) {
 				await this.invalidateBinding(resolved);
 				continue;
 			}
@@ -1273,7 +1282,7 @@ export class AntigravityRuntime {
 			if (saved && (saved.cwd !== cwd || saved.credentialId !== credentialId ||
 				context.messages.length < saved.messageCount ||
 				messagesFingerprint(context.messages.slice(0, saved.messageCount)) !== saved.historyFingerprint)) {
-				this.sessionStore?.remove(saved.piSessionId, saved.acpSessionId);
+				this.removeSavedSession(saved.piSessionId, saved.acpSessionId);
 			} else if (saved) {
 				if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
 					try {
@@ -1290,7 +1299,7 @@ export class AntigravityRuntime {
 						session = { sessionId: saved.acpSessionId, ...loaded };
 						restored = true;
 					} catch {
-						this.sessionStore?.remove(saved.piSessionId);
+						this.removeSavedSession(saved.piSessionId);
 					}
 				}
 			}
@@ -1300,7 +1309,7 @@ export class AntigravityRuntime {
 			const acpPolicy = this.acpPermissionPolicy(mode);
 			const modeId = permissionModeId(session, acpPolicy);
 			if (modeId === undefined) {
-				if (piSessionId) this.sessionStore?.remove(piSessionId);
+				if (piSessionId) this.removeSavedSession(piSessionId);
 				const applying = mode === acpPolicy ? "" : ` while applying '${mode}'`;
 				throw new AntigravityAcpError("protocol", `Antigravity ${restored ? "restored" : "new"} session${applying} ${unsupportedPermissionMode(session, acpPolicy)}`);
 			}
@@ -1311,7 +1320,9 @@ export class AntigravityRuntime {
 			const currentModel = sessionModels(session)?.currentModelId;
 			if (splitSessionModelId(session, acpModelId) || currentModel !== acpModelId) await connection.setModel(session.sessionId, acpModelId, signal);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			if (mode !== this.effectivePermissionMode(this.resolveProfile(context))) {
+			const setupProfile = this.resolveProfile(context);
+			if (mode !== this.effectivePermissionMode(setupProfile) ||
+				nativeProfileKey(profile) !== nativeProfileKey(setupProfile)) {
 				throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
 			}
 			if (profile?.provision && policyEpoch !== this.provisionedPolicyEpoch) {
@@ -1323,6 +1334,7 @@ export class AntigravityRuntime {
 				instanceId: crypto.randomUUID(),
 				credentialId,
 				profile,
+				profileKey: nativeProfileKey(profile),
 				cwd,
 				connection,
 				initialize,
@@ -1348,7 +1360,7 @@ export class AntigravityRuntime {
 				toolBatchTimer: undefined,
 				bridge,
 				mcpHttp,
-				toolFingerprint: piToolFingerprint(tools),
+				toolFingerprint: piToolFingerprint(tools, restricted),
 				omittedTools,
 				turnCompletion: undefined,
 				abortRequested: false,
@@ -1388,22 +1400,39 @@ export class AntigravityRuntime {
 		this.persistBinding(binding);
 	}
 
+	private removeSavedSession(piSessionId: string, acpSessionId?: string, tolerateAll = false): void {
+		try {
+			this.sessionStore?.remove(piSessionId, acpSessionId);
+		} catch (error) {
+			this.discardedSessions.add(piSessionId);
+			if (!tolerateAll && !isLockedSessionStoreError(error)) throw error;
+		}
+	}
+
 	private persistBinding(binding: Binding): void {
 		if (!binding.piSessionId) return;
-		if (binding.needsReconstruction) { this.sessionStore?.remove(binding.piSessionId); return; }
-		this.sessionStore?.save({
-			piSessionId: binding.piSessionId,
-			acpSessionId: binding.session.sessionId,
-			acpModelId: binding.modelId,
-			credentialId: binding.credentialId,
-			cwd: binding.cwd,
-			messageCount: binding.messageCount,
-			historyFingerprint: binding.historyFingerprint,
-			...(binding.expectedAssistantFingerprint
-				? { expectedAssistantFingerprint: binding.expectedAssistantFingerprint }
-				: {}),
-			lastActive: Date.now(),
-		});
+		if (binding.needsReconstruction) { this.removeSavedSession(binding.piSessionId); return; }
+		if (!this.sessionStore) return;
+		try {
+			this.sessionStore.save({
+				piSessionId: binding.piSessionId,
+				acpSessionId: binding.session.sessionId,
+				acpModelId: binding.modelId,
+				credentialId: binding.credentialId,
+				cwd: binding.cwd,
+				messageCount: binding.messageCount,
+				historyFingerprint: binding.historyFingerprint,
+				...(binding.expectedAssistantFingerprint
+					? { expectedAssistantFingerprint: binding.expectedAssistantFingerprint }
+					: {}),
+				lastActive: Date.now(),
+			});
+		} catch (error) {
+			if (!isLockedSessionStoreError(error)) throw error;
+			// A leftover lock must never turn an already-completed turn into an error.
+			this.discardedSessions.add(binding.piSessionId);
+			return;
+		}
 		// The save replaced any record the store failed to remove.
 		this.discardedSessions.delete(binding.piSessionId);
 	}
@@ -1590,11 +1619,7 @@ export class AntigravityRuntime {
 		// The process exit handler may already have evicted the binding, so match the record by its ACP session,
 		// which also spares a newer binding's record.
 		if (removeSaved && binding.piSessionId) {
-			try {
-				this.sessionStore?.remove(binding.piSessionId, binding.session.sessionId);
-			} catch {
-				this.discardedSessions.add(binding.piSessionId);
-			}
+			this.removeSavedSession(binding.piSessionId, binding.session.sessionId, true);
 		}
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
 	}
@@ -1685,7 +1710,7 @@ export class AntigravityRuntime {
 			// immutable prompt, then rebuild without persisting a stale session fingerprint.
 			binding.needsReconstruction = true;
 			if (prefixDrifted) binding.staleContextUsage = true;
-			if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
+			if (binding.piSessionId) this.removeSavedSession(binding.piSessionId);
 		}
 	}
 
@@ -1749,6 +1774,22 @@ export class AntigravityRuntime {
 	private assertActive(): void {
 		if (this.disposed) throw new AntigravityAcpError("process_exit", "Antigravity ACP runtime is closed");
 	}
+}
+
+function nativeProfileKey(profile: NativeProfile | undefined): string | undefined {
+	if (!profile) return undefined;
+	return JSON.stringify([
+		profile.mode,
+		profile.restricted,
+		profile.forbidSkipPermissions,
+		profile.dir,
+		profile.appDataDir,
+		profile.provision,
+	]);
+}
+
+function isLockedSessionStoreError(error: unknown): boolean {
+	return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "ELOCKED";
 }
 
 function positiveInt(value: number | string | undefined, fallback: number, minimum = 1): number {

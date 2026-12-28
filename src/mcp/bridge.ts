@@ -98,14 +98,18 @@ export interface ToolOmission {
 	reason: string;
 }
 
-export function piToolFingerprint(tools: readonly Tool[]): string {
+export function piToolFingerprint(tools: readonly Tool[], restricted = false): string {
 	const omissions: ToolOmission[] = [];
-	const projected = projectTools(tools, omissions);
-	return projectionFingerprint(projected, omissions);
+	const projected = projectTools(tools, omissions, restricted);
+	return projectionFingerprint(projected, omissions, restricted);
 }
 
-function projectionFingerprint(tools: BridgeTool[], omissions: ToolOmission[]): string {
-	return JSON.stringify([tools.map((tool) => [tool.mcpName, tool.description, tool.inputSchema]), omissions]);
+function projectionFingerprint(tools: BridgeTool[], omissions: ToolOmission[], restricted = false): string {
+	return JSON.stringify([
+		tools.map((tool) => [tool.mcpName, tool.description, tool.inputSchema]),
+		omissions,
+		restricted,
+	]);
 }
 
 export function planToolProjection(tools: readonly Tool[], restricted = false): ToolOmission[] {
@@ -141,7 +145,7 @@ export class PiMcpBridge {
 		this.extraByName = new Map(this.extraTools.map((tool) => [tool.mcpName, tool]));
 		this.eagerListing = listingFor(this.eagerTools);
 		this.extraListing = listingFor(this.extraTools);
-		this.fingerprint = projectionFingerprint(this.tools, this.omissions);
+		this.fingerprint = projectionFingerprint(this.tools, this.omissions, restricted);
 	}
 
 	get empty(): boolean {
@@ -196,7 +200,7 @@ export class PiMcpBridge {
 		for (let index = 0; index < entries.length; index++) {
 			const entry = entries[index]!;
 			const toolLine = `- ${entry.tool.mcpName}: ${formatCompactSchema(entry.tool.inputSchema)}`;
-			const addition = `${entry.heading !== undefined ? `${entry.heading}\n` : ""}${toolLine}`;
+			const addition = entry.heading === undefined ? toolLine : `${entry.heading}\n${toolLine}`;
 			const additionBytes = Buffer.byteLength(addition, "utf8") + 1;
 			const remainingAfter = entries.length - index - 1;
 			const nextTrailer = remainingAfter > 0
@@ -286,7 +290,9 @@ export class PiMcpBridge {
 	}
 
 	private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-		const route = request.url === "/mcp" ? "eager" : request.url === "/mcp-ext" ? "extra" : undefined;
+		let route: "eager" | "extra" | undefined;
+		if (request.url === "/mcp") route = "eager";
+		else if (request.url === "/mcp-ext") route = "extra";
 		if (!route || request.method !== "POST") {
 			response.writeHead(405).end();
 			return;
@@ -469,7 +475,7 @@ function packTools(tools: BridgeTool[], budget: number): { eager: BridgeTool[]; 
 		.map((tool, index) => ({ tool, index }))
 		.sort((left, right) => {
 			const priority = toolPriority(left.tool.piName) - toolPriority(right.tool.piName);
-			return priority !== 0 ? priority : left.index - right.index;
+			return priority === 0 ? left.index - right.index : priority;
 		})
 		.map(({ tool }) => tool);
 	let used = 0;

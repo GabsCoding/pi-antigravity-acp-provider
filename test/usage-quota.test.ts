@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parseUsageQuota } from "../src/acp/usage-quota.js";
+import { quotaFromPrompt, RuntimeMetrics } from "../src/status.js";
 
 const reply = fs.readFileSync(new URL("./fixtures/usage-reply.md", import.meta.url), "utf8");
 const now = 1_800_000_000_000;
@@ -53,5 +54,54 @@ describe("parseUsageQuota", () => {
 		expect(() => parseUsageQuota(unavailable("- Not applicable for current authentication method."), now))
 			.toThrow("Not applicable for current authentication method.");
 		expect(() => parseUsageQuota("Hello", now)).toThrow("no quota groups");
+	});
+});
+
+function promptResponse(quota: Record<string, unknown>) {
+	return {
+		stopReason: "end_turn",
+		_meta: { quota },
+	} as unknown as Parameters<typeof quotaFromPrompt>[0];
+}
+
+describe("quotaFromPrompt reset timestamps", () => {
+	it("normalizes second, millisecond, microsecond, and ISO string resets", () => {
+		expect(quotaFromPrompt(promptResponse({ remainingQueries: 5, resetTimestamp: 1_700_000_000 }))?.resetAt)
+			.toBe("2023-11-14T22:13:20.000Z");
+		expect(quotaFromPrompt(promptResponse({ remainingQueries: 5, resetTimestamp: 1_700_000_000_000 }))?.resetAt)
+			.toBe("2023-11-14T22:13:20.000Z");
+		expect(quotaFromPrompt(promptResponse({ remainingQueries: 5, resetTimestamp: 1.7e15 }))?.resetAt)
+			.toBe("2023-11-14T22:13:20.000Z");
+		expect(quotaFromPrompt(promptResponse({ remainingQueries: 5, resetAt: "2026-01-12T18:00:00.000Z" }))?.resetAt)
+			.toBe("2026-01-12T18:00:00.000Z");
+	});
+
+	it("omits out-of-range reset timestamps without throwing", () => {
+		for (const resetTimestamp of [1e20, -1e20, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+			const snapshot = quotaFromPrompt(promptResponse({ remainingQueries: 5, resetTimestamp }));
+			expect(snapshot).toEqual({ remaining: 5 });
+		}
+	});
+
+	it("records usage without throwing on microsecond and invalid reset timestamps", () => {
+		const metrics = new RuntimeMetrics();
+		const usage = {
+			input: 10,
+			output: 5,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 15,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+
+		expect(() =>
+			metrics.record(promptResponse({ remainingQueries: 5, resetTimestamp: 1.7e15 }), usage),
+		).not.toThrow();
+		expect(metrics.latestQuota?.resetAt).toBe("2023-11-14T22:13:20.000Z");
+
+		expect(() =>
+			metrics.record(promptResponse({ remainingQueries: 4, resetTimestamp: 1e20 }), usage),
+		).not.toThrow();
+		expect(metrics.latestQuota).toEqual({ remaining: 4 });
 	});
 });

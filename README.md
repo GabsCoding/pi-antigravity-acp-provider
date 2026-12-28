@@ -194,7 +194,7 @@ Settings live in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` —
 | `contextWindow` | `450000` | Integer from `65537` to `1000000`. Pi compacts above `contextWindow - reserveTokens` (`433,616` tokens with Pi's default reserve). Applies to both backends; restart Pi after changing it. |
 | `nativeWorkflows` | `false` | When `false`, excludes `run_workflow` so Antigravity does not generate `skills/system/run-workflow/SKILL.md` in the workspace. Set `true` to let the tool lists control it. |
 | `readonly` | off | When `true`, every `ask_antigravity` run is sandboxed in plan mode. |
-| `enabledTools` | unset (all allowed) | Allowlist of Antigravity built-in tool IDs, e.g. `["search_web", "read_url_content"]`. An empty array or non-array value disables all built-ins and leaves Pi MCP tools available. |
+| `enabledTools` | unset (all allowed) | Allowlist of Antigravity built-in tool IDs, e.g. `["search_web", "read_url_content"]`. An explicit empty array disables all built-ins and leaves Pi MCP tools available; non-array values are ignored. |
 | `disabledTools` | `[]` | Denylist of Antigravity built-in tool IDs, e.g. `["run_command", "generate_image"]`. The denylist wins when both lists are set. `run_workflow` is added while `nativeWorkflows` is `false`. |
 
 Restart Pi after changing tool settings or `contextWindow`. Tool filters apply to new, loaded, and resumed ACP sessions and do not filter Pi's `pi_*` MCP tools or replace permission controls.

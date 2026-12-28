@@ -1,7 +1,8 @@
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import { mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { formatBackgroundResult, MAX_DELIVERY_CHARS } from "../src/tasks/deliver.js";
 import { buildConversationDigest, writeTranscriptFile } from "../src/tasks/ask.js";
@@ -12,8 +13,38 @@ import {
 	recordRunFinished,
 	recordRunStart,
 } from "../src/tasks/ledger.js";
-import { listArtifacts, listTaskLogs, probeLiveness, resolveAgyStateRoot } from "../src/tasks/paths.js";
+import {
+	listArtifacts,
+	listTaskLogs,
+	openPath,
+	probeLiveness,
+	resolveAgyStateRoot,
+	resolveConversationDir,
+	tailTaskLog,
+} from "../src/tasks/paths.js";
 import { BackgroundRegistry, MAX_CONCURRENT } from "../src/tasks/registry.js";
+
+const spawnMock = vi.hoisted(() => ({
+	active: false,
+	child: undefined as unknown,
+}));
+
+vi.mock("node:child_process", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:child_process")>();
+	const { EventEmitter: MockEventEmitter } = await import("node:events");
+	return {
+		...actual,
+		spawn: (...args: Parameters<typeof actual.spawn>) => {
+			if (spawnMock.active) {
+				const child = new MockEventEmitter() as EventEmitter & { unref: () => void };
+				child.unref = () => {};
+				spawnMock.child = child;
+				return child as unknown as ReturnType<typeof actual.spawn>;
+			}
+			return actual.spawn(...args);
+		},
+	};
+});
 
 function handle() {
 	let killed = 0;
@@ -158,6 +189,111 @@ describe("paths", () => {
 	it("probeLiveness returns an empty set for no files", async () => {
 		const active = await probeLiveness([]);
 		expect(active?.size).toBe(0);
+	});
+
+	it("does not crash when the platform opener is unavailable", async () => {
+		spawnMock.active = true;
+		spawnMock.child = undefined;
+		try {
+			await expect(openPath(path.join(root, "missing-target.txt"))).resolves.toBeUndefined();
+			const child = spawnMock.child as EventEmitter;
+			expect(child).toBeDefined();
+			expect(() =>
+				child.emit("error", Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" })),
+			).not.toThrow();
+		} finally {
+			spawnMock.active = false;
+			spawnMock.child = undefined;
+		}
+	});
+
+	it("rejects conversation ids that escape the brain root", async () => {
+		const outside = path.join(root, "outside");
+		await mkdir(outside, { recursive: true });
+		await writeFile(path.join(outside, "secret.txt"), "secret");
+		const conversation = path.join(root, "brain", "conv-1");
+		await mkdir(conversation, { recursive: true });
+		await writeFile(path.join(conversation, "chart.png"), "x");
+		await symlink(outside, path.join(root, "brain", "escape-link"), "dir");
+
+		expect(await resolveConversationDir("../../..")).toBeUndefined();
+		expect(await resolveConversationDir("../outside")).toBeUndefined();
+		expect(await resolveConversationDir("conv-1/nested")).toBeUndefined();
+		expect(await resolveConversationDir("escape-link")).toBeUndefined();
+		expect(await listArtifacts("../../..")).toEqual([]);
+		expect(await listArtifacts("../outside")).toEqual([]);
+		expect(await listArtifacts("escape-link")).toEqual([]);
+		expect((await listArtifacts("conv-1")).map((entry) => entry.name)).toEqual(["chart.png"]);
+	});
+
+	it("excludes symlinked task logs that escape the task directory", async () => {
+		const tasks = path.join(root, "brain", "conv-3", ".system_generated", "tasks");
+		await mkdir(tasks, { recursive: true });
+		await writeFile(path.join(tasks, "task-2.log"), "inside\n");
+		const outside = await mkdtemp(path.join(os.tmpdir(), "acp-outside-"));
+		try {
+			const secret = path.join(outside, "secret.log");
+			await writeFile(secret, "outside-secret\n");
+			await symlink(secret, path.join(tasks, "task-1.log"));
+
+			const logs = await listTaskLogs();
+			expect(logs.map((entry) => entry.id)).toEqual([2]);
+			expect(await tailTaskLog(1)).toBeUndefined();
+			expect(await tailTaskLog(2)).toBe("inside\n");
+		} finally {
+			await rm(outside, { recursive: true, force: true });
+		}
+	});
+
+	it("ignores escaping symlinked conversations during automatic selection", async () => {
+		const conversation = path.join(root, "brain", "conv-valid");
+		await mkdir(conversation, { recursive: true });
+		await writeFile(path.join(conversation, "chart.png"), "x");
+		const old = new Date("2000-01-01T00:00:00.000Z");
+		await utimes(conversation, old, old);
+
+		const outside = path.join(root, "outside-conversation");
+		await mkdir(outside, { recursive: true });
+		await writeFile(path.join(outside, "secret.txt"), "secret");
+		await symlink(outside, path.join(root, "brain", "conv-escape"), "dir");
+		const recent = new Date();
+		await utimes(outside, recent, recent);
+
+		expect((await resolveConversationDir())?.id).toBe("conv-valid");
+		expect((await listArtifacts()).map((entry) => entry.name)).toEqual(["chart.png"]);
+	});
+
+	it("returns nothing when only escaping symlinked conversations exist", async () => {
+		await mkdir(path.join(root, "brain"), { recursive: true });
+		const outside = path.join(root, "outside-only");
+		await mkdir(outside, { recursive: true });
+		await symlink(outside, path.join(root, "brain", "conv-escape"), "dir");
+
+		expect(await resolveConversationDir()).toBeUndefined();
+		expect(await listArtifacts()).toEqual([]);
+	});
+
+	it("rejects symlinked task directories that escape the state root", async () => {
+		const tasksConversation = path.join(root, "brain", "conv-tasks-link");
+		await mkdir(path.join(tasksConversation, ".system_generated"), { recursive: true });
+		const ancestorConversation = path.join(root, "brain", "conv-ancestor-link");
+		await mkdir(ancestorConversation, { recursive: true });
+		const outside = await mkdtemp(path.join(os.tmpdir(), "acp-outside-tasks-"));
+		try {
+			await writeFile(path.join(outside, "task-1.log"), "outside-secret\n");
+			await symlink(outside, path.join(tasksConversation, ".system_generated", "tasks"), "dir");
+
+			const ancestorTarget = path.join(outside, "ancestor");
+			await mkdir(path.join(ancestorTarget, "tasks"), { recursive: true });
+			await writeFile(path.join(ancestorTarget, "tasks", "task-2.log"), "ancestor-secret\n");
+			await symlink(ancestorTarget, path.join(ancestorConversation, ".system_generated"), "dir");
+
+			expect(await listTaskLogs()).toEqual([]);
+			expect(await tailTaskLog(1)).toBeUndefined();
+			expect(await tailTaskLog(2)).toBeUndefined();
+		} finally {
+			await rm(outside, { recursive: true, force: true });
+		}
 	});
 });
 

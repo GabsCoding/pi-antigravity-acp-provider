@@ -54,18 +54,34 @@ export function quotaFromPrompt(response: PromptResponse): QuotaSnapshot | undef
 	const remaining = number(quota.remainingRequests) ?? number(quota.remainingQueries) ?? number(quota.remaining);
 	const limit = number(quota.requestLimit) ?? number(quota.queryLimit) ?? number(quota.limit);
 	const reset = quota.resetTimestamp ?? quota.resetAt ?? quota.reset_time;
+	const resetAt = formatResetAt(reset);
 	const tier = quota.tier ?? quota.plan;
 	const model = quota.model ?? quota.modelId;
 	const snapshot: QuotaSnapshot = {
 		...(remaining !== undefined ? { remaining } : {}),
 		...(limit !== undefined ? { limit } : {}),
-		...(typeof reset === "string" || typeof reset === "number"
-			? { resetAt: typeof reset === "number" ? new Date(reset > 1e12 ? reset : reset * 1000).toISOString() : reset }
-			: {}),
+		...(resetAt !== undefined ? { resetAt } : {}),
 		...(typeof tier === "string" ? { tier } : {}),
 		...(typeof model === "string" ? { model } : {}),
 	};
 	return Object.keys(snapshot).length > 0 ? snapshot : undefined;
+}
+
+function formatResetAt(value: unknown): string | undefined {
+	if (typeof value === "string") return value;
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
+	let millis: number;
+	if (value < 1e12) millis = value * 1000;
+	else if (value < 1e15) millis = value;
+	else if (value < 1e18) millis = Math.floor(value / 1000);
+	else return undefined;
+	const date = new Date(millis);
+	if (!Number.isFinite(date.getTime())) return undefined;
+	try {
+		return date.toISOString();
+	} catch {
+		return undefined;
+	}
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {

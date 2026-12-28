@@ -81,7 +81,7 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 		...(typeof parsed.nativeCliPath === "string" && parsed.nativeCliPath.trim().length > 0
 			? { nativeCliPath: parsed.nativeCliPath.trim() }
 			: {}),
-		...(parsed.enabledTools === undefined ? {} : { enabledTools: parseToolNames(parsed.enabledTools) }),
+		...(Array.isArray(parsed.enabledTools) ? { enabledTools: parseToolNames(parsed.enabledTools) } : {}),
 		disabledTools: parseToolNames(parsed.disabledTools),
 	};
 }

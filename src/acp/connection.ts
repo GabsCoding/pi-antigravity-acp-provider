@@ -565,7 +565,8 @@ function classifyError(error: unknown): Error {
 				: undefined;
 	if (structured) {
 		const detail = structuredErrorDetail(structured.data);
-		const message = detail ? `${structured.message}: ${detail}` : structured.message;
+		const baseMessage = redact(structured.message);
+		const message = detail ? `${baseMessage}: ${detail}` : baseMessage;
 		if (structured.code === -32000) {
 			return new AntigravityAcpError("auth", `Antigravity authentication required: ${message}`, {
 				cause: error,
@@ -575,7 +576,14 @@ function classifyError(error: unknown): Error {
 			cause: error,
 		});
 	}
-	return error instanceof Error ? error : new Error(String(error));
+	if (error instanceof Error) {
+		const redacted = redact(error.message);
+		if (redacted === error.message) return error;
+		const sanitized = new Error(redacted);
+		sanitized.name = error.name;
+		return sanitized;
+	}
+	return new Error(redact(String(error)));
 }
 
 function structuredErrorDetail(data: unknown): string | undefined {

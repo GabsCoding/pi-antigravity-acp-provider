@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AcpSessionStore } from "../src/acp/session-store.js";
 import { withStoreLock } from "../src/acp/store-lock.js";
 
@@ -67,5 +67,65 @@ describe("cross-process session transactions", () => {
 			withStoreLock(file, () => fs.writeFileSync(file, "[]"));
 			expect(fs.existsSync(`${file}.lock`)).toBe(false);
 		} finally { fs.rmSync(dir, { recursive: true, force: true }); }
+	});
+
+	it("installs a non-throwing onCompromised lock handler", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-lock-compromised-"));
+		try {
+			vi.resetModules();
+			let captured: Record<string, unknown> | undefined;
+			vi.doMock("proper-lockfile", () => ({
+				lockSync: (_file: string, options: Record<string, unknown>) => {
+					captured = options;
+					return () => undefined;
+				},
+			}));
+			const { withStoreLock: withMockedLock } = await import("../src/acp/store-lock.js");
+			const file = path.join(dir, "sessions.json");
+			withMockedLock(file, () => {
+				const onCompromised = captured?.onCompromised;
+				expect(typeof onCompromised).toBe("function");
+				if (typeof onCompromised !== "function") throw new Error("missing onCompromised handler");
+				expect(() => (onCompromised as (error: Error) => void)(new Error("lock compromised"))).not.toThrow();
+			});
+		} finally {
+			vi.doUnmock("proper-lockfile");
+			vi.resetModules();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves the callback error when release also fails", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-lock-release-failed-"));
+		try {
+			vi.resetModules();
+			vi.doMock("proper-lockfile", () => ({
+				lockSync: () => () => { throw new Error("release failed"); },
+			}));
+			const { withStoreLock: withMockedLock } = await import("../src/acp/store-lock.js");
+			const file = path.join(dir, "sessions.json");
+			expect(() => withMockedLock(file, () => { throw new Error("update failed"); })).toThrow("update failed");
+		} finally {
+			vi.doUnmock("proper-lockfile");
+			vi.resetModules();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("propagates release errors when the callback succeeds", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-lock-release-error-"));
+		try {
+			vi.resetModules();
+			vi.doMock("proper-lockfile", () => ({
+				lockSync: () => () => { throw new Error("release failed"); },
+			}));
+			const { withStoreLock: withMockedLock } = await import("../src/acp/store-lock.js");
+			const file = path.join(dir, "sessions.json");
+			expect(() => withMockedLock(file, () => undefined)).toThrow("release failed");
+		} finally {
+			vi.doUnmock("proper-lockfile");
+			vi.resetModules();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

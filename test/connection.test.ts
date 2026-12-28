@@ -155,6 +155,93 @@ describe("AntigravityAcpConnection", () => {
 		}
 	});
 
+	it("redacts secrets from JSON-RPC error messages in ACP errors", async () => {
+		const script = `
+			const readline = require("node:readline");
+			const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+			const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+			rl.on("line", (line) => {
+				if (!line.trim()) return;
+				const msg = JSON.parse(line);
+				if (msg.method === "initialize") {
+					send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "error-agent", version: "1.6.4" }, agentCapabilities: {} } });
+				} else if (msg.method === "session/new") {
+					send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "Upstream failed Authorization: Bearer secret-message-token AIza1234567890abcdefghijkl https://user:pass@proxy.test" } });
+				}
+			});
+		`;
+		const connection = new AntigravityAcpConnection({
+			cwd: process.cwd(),
+			command: process.execPath,
+			args: ["-e", script],
+		});
+		try {
+			await connection.initialize();
+			const error = await connection.newSession(process.cwd()).catch((cause: unknown) => cause);
+			expect(error).toBeInstanceOf(AntigravityAcpError);
+			const message = (error as Error).message;
+			expect(message).toContain("Antigravity ACP error -32603:");
+			expect(message).toContain("<redacted>");
+			expect(message).not.toContain("secret-message-token");
+			expect(message).not.toContain("AIza1234567890abcdefghijkl");
+			expect(message).not.toContain("user:pass@proxy.test");
+		} finally {
+			await connection.close();
+		}
+	});
+
+	it("redacts secrets from plain request errors", async () => {
+		const connection = new AntigravityAcpConnection({
+			cwd: path.dirname(fakeAgent),
+			command: process.execPath,
+			args: [fakeAgent],
+		});
+		try {
+			await connection.initialize();
+			const internals = connection as unknown as {
+				connection: { agent: { request: (...args: unknown[]) => Promise<unknown> } };
+			};
+			internals.connection.agent.request = async () => {
+				throw new Error("proxy rejected Authorization: Bearer plain-secret AIza1234567890abcdefghijkl https://user:pass@proxy.test");
+			};
+			const error = await connection.newSession(process.cwd()).catch((cause: unknown) => cause);
+			expect(error).toBeInstanceOf(Error);
+			expect(error).not.toBeInstanceOf(AntigravityAcpError);
+			expect((error as { code?: unknown }).code).not.toBe("protocol");
+			const message = (error as Error).message;
+			expect(message).toContain("<redacted>");
+			expect(message).not.toContain("plain-secret");
+			expect(message).not.toContain("AIza1234567890abcdefghijkl");
+			expect(message).not.toContain("user:pass@proxy.test");
+			expect((error as Error).cause).toBeUndefined();
+		} finally {
+			await connection.close();
+		}
+	});
+
+	it("returns a plain request error unchanged when its message has no secrets", async () => {
+		const connection = new AntigravityAcpConnection({
+			cwd: path.dirname(fakeAgent),
+			command: process.execPath,
+			args: [fakeAgent],
+		});
+		try {
+			await connection.initialize();
+			const internals = connection as unknown as {
+				connection: { agent: { request: (...args: unknown[]) => Promise<unknown> } };
+			};
+			const original = new Error("ACP connection closed");
+			internals.connection.agent.request = async () => {
+				throw original;
+			};
+			const error = await connection.newSession(process.cwd()).catch((cause: unknown) => cause);
+			expect(error).toBe(original);
+			expect(error).not.toBeInstanceOf(AntigravityAcpError);
+		} finally {
+			await connection.close();
+		}
+	});
+
 	it("uses stable grouped config options for discovery, model/mode selection and restoration", async () => {
 		const connection = new AntigravityAcpConnection({
 			cwd: path.dirname(fakeAgent), command: process.execPath, args: [fakeAgent, "config-options"],
