@@ -303,13 +303,15 @@ Read [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) fo
 
 ### Antigravity Terms (Section 6(b)) Risk Overview
 
-> **Informational only, not legal advice.** Google owns the final interpretation of the [Google Antigravity Additional Terms](https://antigravity.google/terms/). Percentage ranges below are **heuristic estimates of relative Clause 6(b) exposure**, not official Google enforcement statistics.
+> **Informational only, not legal advice.** Google owns the final interpretation of the [Google Antigravity Additional Terms](https://antigravity.google/terms/). Percentage ranges below are **relative Clause 6(b) policy sensitivity / exposure estimates — NOT ban probabilities, enforcement predictions, or official Google statistics**.
 
-| Mode / Pattern | Estimated Clause 6(b) Risk | Why & Safeguards |
+| Mode / Pattern | Clause 6(b) Policy Sensitivity / Exposure (est.) | Why & Safeguards |
 | --- | --- | --- |
-| `organic` / `auto` (organic profile) | **Low (`~10–20%` est.)** | Runs unmodified official `agy acp` with official CLI login and personal account, keeping Antigravity in its native agent role and tools. |
-| `full-delegation` | **Moderate (`~30–45%` est.)** | Uses only official mechanisms (`--gemini-dir`, `settings.json`, MCP `pi-bridge`/`pi-ext`) with no binary patches or OAuth extraction, but strong host-driven orchestration leaves residual Clause 6(b) interpretation risk. |
-| `enabledTools: []`, raw/OpenAI proxies, OAuth extraction, or binary patches *(not supported)* | **Critical (`~85–100%` est. — Prohibited)** | Directly matches Clause 6(b) raw model proxy or runtime-bypass patterns; never configure or expose this fork that way. |
+| `organic` / `auto` (organic profile) | **Very Low (`~1–5%` est.)** | Runs unmodified official `agy acp` with official CLI login and personal account, keeping Antigravity in its native agent role and built-in tools. |
+| `full-delegation` | **Low–Moderate (`~10–20%` est.)** | Uses only official mechanisms (`--gemini-dir`, `settings.json`, MCP `pi-bridge`/`pi-ext`) with no binary patches or OAuth extraction, while host-driven orchestration leaves residual Clause 6(b) interpretation gray area. |
+| **`enabledTools: []` (`disabled / not used by this fork`)**, raw/OpenAI proxies, OAuth token extraction, client spoofing (e.g., impersonating another client), multi-account pooling, or binary patches *(prohibited)* | **Critical (`~80–100%` est. — Not Used / Prohibited)** | Directly matches Clause 6(b) raw model proxy or runtime-bypass patterns; this fork never uses `enabledTools: []` in its Gentle Shell profiles and never configures or exposes these patterns. |
+
+> **`enabledTools: []` clarification:** the upstream `enabledTools` config key still exists in `src/config.ts` for upstream parity, but `enabledTools: []` is disabled / not used by this fork's Gentle Shell profiles and is prohibited as a Clause 6(b) raw-proxy pattern.
 
 ## Compatibility
 
