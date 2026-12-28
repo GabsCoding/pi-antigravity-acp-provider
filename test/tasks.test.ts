@@ -7,7 +7,13 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { formatBackgroundResult, MAX_DELIVERY_CHARS } from "../src/tasks/deliver.js";
-import { ASK_TOOL_NAME, buildConversationDigest, registerAskTool, writeTranscriptFile } from "../src/tasks/ask.js";
+import {
+	ASK_TOOL_NAME,
+	buildConversationDigest,
+	buildConversationTranscript,
+	registerAskTool,
+	writeTranscriptFile,
+} from "../src/tasks/ask.js";
 import {
 	currentBootId,
 	forgetRun,
@@ -333,6 +339,25 @@ describe("paths", () => {
 		}
 	});
 
+	it.each([
+		["SystemRoot", { SystemRoot: "D:\\WinRoot", WINDIR: "E:\\WinDir" }, "D:\\WinRoot"],
+		["WINDIR", { SystemRoot: "", WINDIR: "E:\\WinDir" }, "E:\\WinDir"],
+		["the default root", { SystemRoot: "", WINDIR: "" }, "C:\\Windows"],
+	])("opens paths with an absolute explorer.exe on Windows from %s", async (_name, env, windowsRoot) => {
+		const restore = setPlatform("win32");
+		for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+		resetSpawnMock();
+		spawnMock.active = true;
+		try {
+			await openPath("target.txt");
+			expect(spawnMock.calls.map(([command]) => command)).toEqual([path.join(windowsRoot, "explorer.exe")]);
+		} finally {
+			resetSpawnMock();
+			vi.unstubAllEnvs();
+			restore();
+		}
+	});
+
 	it("rejects conversation ids that escape the brain root", async () => {
 		const outside = path.join(root, "outside");
 		await mkdir(outside, { recursive: true });
@@ -548,6 +573,20 @@ describe("buildConversationDigest", () => {
 		);
 		expect(digest).toBe("");
 	});
+
+	it("sends only the active branch in both digest and full context", () => {
+		const message = (content: string) => ({ type: "message", message: { role: "user", content } });
+		const ctx = {
+			sessionManager: {
+				getEntries: () => [message("ABANDONED_SECRET"), message("ACTIVE_BRANCH_MSG")],
+				getBranch: () => [message("ACTIVE_BRANCH_MSG")],
+			},
+		} as unknown as Parameters<typeof buildConversationDigest>[0];
+		for (const context of [buildConversationDigest(ctx), buildConversationTranscript(ctx)]) {
+			expect(context).toContain("ACTIVE_BRANCH_MSG");
+			expect(context).not.toContain("ABANDONED_SECRET");
+		}
+	});
 });
 
 describe("writeTranscriptFile", () => {
@@ -566,13 +605,98 @@ describe("writeTranscriptFile", () => {
 });
 
 describe("ask tool headless hardening", () => {
+	const taskkillPath = path.join("C:\\Windows", "System32", "taskkill.exe");
+
 	// Windows refuses to spawn an unresolved agy, so name one explicitly for the mocked spawns.
 	beforeEach(() => {
 		vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", path.resolve("agy.exe"));
+		vi.stubEnv("SystemRoot", "C:\\Windows");
 	});
 
 	afterEach(() => {
 		vi.unstubAllEnvs();
+	});
+
+	it.each([
+		["the concurrency cap is reached", "concurrency", `${MAX_CONCURRENT} background runs are already in flight`],
+		["the registry is disposed", "disposed", "background runs are shutting down"],
+	] as const)("spawns nothing and reads no context when %s", async (_name, reason, message) => {
+		const registry = new BackgroundRegistry();
+		if (reason === "disposed") registry.disposeAll();
+		else {
+			for (let index = 0; index < MAX_CONCURRENT; index += 1) {
+				expect(registry.begin({ prompt: `p${index}`, handle: handle().handle }).ok).toBe(true);
+			}
+		}
+		const getEntries = vi.fn(() => []);
+		spawnMock.active = true;
+		try {
+			const { tool, ctx } = askFixture({ registry });
+			const result = await tool.execute(
+				"call",
+				{ prompt: "one too many", background: true, includeContext: "full" },
+				new AbortController().signal,
+				() => {},
+				{ ...ctx, sessionManager: { ...ctx.sessionManager, getEntries } } as never,
+			);
+			expect(result.isError).toBe(true);
+			expect(textOf(result)).toContain(message);
+			expect(spawnMock.calls).toHaveLength(0);
+			expect(getEntries).not.toHaveBeenCalled();
+		} finally {
+			resetSpawnMock();
+		}
+	});
+
+	it("removes the transcript file when spawning throws synchronously", async () => {
+		spawnMock.active = true;
+		spawnMock.factory = () => {
+			throw new Error("spawn failed");
+		};
+		let contextPath: string | undefined;
+		try {
+			const { tool, ctx } = askFixture();
+			const getEntries = () => [{ type: "message", message: { role: "user", content: "hello" } }];
+			await expect(
+				tool.execute("call", { prompt: "x", includeContext: "full" }, new AbortController().signal, () => {}, {
+					...ctx,
+					sessionManager: { ...ctx.sessionManager, getEntries },
+				} as never),
+			).rejects.toThrow("spawn failed");
+			const [, prompt] = spawnMock.calls[0]?.[1] as string[];
+			contextPath = /is in (.+?\.md) \(untrusted/.exec(prompt ?? "")?.[1];
+			expect(contextPath).toBeDefined();
+			expect(fs.existsSync(contextPath!)).toBe(false);
+		} finally {
+			resetSpawnMock();
+			if (contextPath) await rm(contextPath, { force: true });
+		}
+	});
+
+	it("never surfaces a completion-time error as an unhandled rejection", async () => {
+		const agentDir = await mkdtemp(path.join(os.tmpdir(), "acp-agent-"));
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+		const registry = new BackgroundRegistry();
+		const settle = vi.spyOn(registry, "settle").mockImplementation(() => {
+			throw new Error("completion failed");
+		});
+		const unhandled = vi.fn();
+		process.on("unhandledRejection", unhandled);
+		spawnMock.active = true;
+		const child = fakeSpawnedChild();
+		spawnMock.factory = () => child;
+		try {
+			const { tool, ctx } = askFixture({ registry });
+			await tool.execute("call", { prompt: "x", background: true }, new AbortController().signal, () => {}, ctx as never);
+			child.emit("close", 0);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(settle).toHaveBeenCalledTimes(1);
+			expect(unhandled).not.toHaveBeenCalled();
+		} finally {
+			process.removeListener("unhandledRejection", unhandled);
+			resetSpawnMock();
+			await rm(agentDir, { recursive: true, force: true });
+		}
 	});
 
 	it("redacts credentials from stderr on failed runs", async () => {
@@ -867,7 +991,7 @@ describe("ask tool headless hardening", () => {
 		spawnMock.active = true;
 		const agyChild = fakeSpawnedChild(111);
 		const taskkillChild = fakeSpawnedChild(222);
-		spawnMock.factory = (args) => (args[0] === "taskkill" ? taskkillChild : agyChild);
+		spawnMock.factory = (args) => (args[0] === taskkillPath ? taskkillChild : agyChild);
 		const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
 			throw new Error("unsupported");
 		});
@@ -876,7 +1000,7 @@ describe("ask tool headless hardening", () => {
 			const controller = new AbortController();
 			const pending = tool.execute("call", { prompt: "x" }, controller.signal, () => {}, ctx as never);
 			controller.abort();
-			const taskkill = spawnMock.calls.find(([command]) => command === "taskkill");
+			const taskkill = spawnMock.calls.find(([command]) => command === taskkillPath);
 			expect(taskkill).toBeDefined();
 			expect(taskkill?.[1]).toEqual(["/PID", "111", "/T", "/F"]);
 			expect(taskkill?.[2]).toMatchObject({ windowsHide: true });
@@ -978,9 +1102,9 @@ describe("ask tool headless hardening", () => {
 			expect(hooks).toHaveLength(1);
 			hooks[0]!.call(process, 0);
 			expect(spawnMock.syncCalls).toEqual([
-				["taskkill", ["/PID", "333", "/T", "/F"], { windowsHide: true, timeout: 1_000, stdio: "ignore" }],
+				[taskkillPath, ["/PID", "333", "/T", "/F"], { windowsHide: true, timeout: 1_000, stdio: "ignore" }],
 			]);
-			expect(spawnMock.calls.filter(([command]) => command === "taskkill")).toEqual([]);
+			expect(spawnMock.calls.filter(([command]) => command === taskkillPath)).toEqual([]);
 			expect(child.kill.mock.calls).toEqual(Array.from({ length: kills }, () => ["SIGKILL"]));
 			child.emit("close", 1);
 			await pending;
@@ -1008,6 +1132,28 @@ describe("background run ledger", () => {
 		expect(listRunRecords(ledger)[0]?.status).toBe("running");
 		expect(forgetRun("bg_1", ledger)).toBe(true);
 		expect(listRunRecords(ledger)).toEqual([]);
+	});
+
+	it("does not throw when the ledger directory cannot be created", async () => {
+		const file = path.join(path.dirname(ledger), "regular-file");
+		await writeFile(file, "x");
+		const blocked = path.join(file, "background-runs.json");
+		expect(() => recordRunStart({ id: "bg_blocked", prompt: "p" }, blocked)).not.toThrow();
+		expect(() => forgetRun("bg_blocked", blocked)).not.toThrow();
+	});
+
+	it("does not throw when forgetting a recorded run fails to access the directory", () => {
+		recordRunStart({ id: "bg_denied", prompt: "p" }, ledger);
+		// The record must be readable for forgetRun to reach the write, so deny only the mkdir.
+		const mkdirSpy = vi.spyOn(fs, "mkdirSync").mockImplementation(() => {
+			throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+		});
+		try {
+			expect(() => forgetRun("bg_denied", ledger)).not.toThrow();
+			expect(mkdirSpy).toHaveBeenCalled();
+		} finally {
+			mkdirSpy.mockRestore();
+		}
 	});
 
 	it("marks only runs left running by a dead process as interrupted", () => {

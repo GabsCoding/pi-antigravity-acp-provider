@@ -9,10 +9,12 @@ import { redactSecrets } from "../acp/errors.js";
 import { loadConfig } from "../config.js";
 import { deliverBackgroundResult } from "./deliver.js";
 import { forgetRun, recordRunStart } from "./ledger.js";
+import { windowsRoot } from "./paths.js";
 import {
 	backgroundRuns,
 	MAX_CONCURRENT,
 	type BackgroundRegistry,
+	type BeginRefusal,
 	type RunHandle,
 } from "./registry.js";
 
@@ -156,6 +158,10 @@ function releaseHardKillTimerOnClose(child: ChildProcess): boolean {
 	return true;
 }
 
+function taskkillBinary(): string {
+	return path.join(windowsRoot(), "System32", "taskkill.exe");
+}
+
 function killWindowsTree(child: ChildProcess, pid: number): void {
 	let fellBack = false;
 	const fallback = () => {
@@ -169,7 +175,7 @@ function killWindowsTree(child: ChildProcess, pid: number): void {
 	};
 	let spawned = false;
 	try {
-		const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+		const killer = spawn(taskkillBinary(), ["/PID", String(pid), "/T", "/F"], {
 			stdio: "ignore",
 			windowsHide: true,
 		});
@@ -278,6 +284,12 @@ function entryText(entry: unknown): string | undefined {
 	return undefined;
 }
 
+/** Entries of the active branch only: abandoned branches must not reach the delegated run. */
+function activeEntries(ctx: ExtensionToolContext): unknown[] {
+	// Older hosts may only provide getEntries().
+	return ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries();
+}
+
 /**
  * A bounded digest of the Pi conversation, so a delegated run can pick up the
  * thread. Returns an empty string when the session cannot be read; the caller
@@ -285,7 +297,7 @@ function entryText(entry: unknown): string | undefined {
  */
 export function buildConversationDigest(ctx: ExtensionToolContext, maxChars = DIGEST_MAX_CHARS): string {
 	try {
-		const entries = ctx.sessionManager.getEntries() as unknown[];
+		const entries = activeEntries(ctx);
 		const lines = entries.map(entryText).filter((line): line is string => Boolean(line));
 		let digest = lines.join("\n");
 		if (digest.length > maxChars) digest = `…\n${digest.slice(digest.length - maxChars)}`;
@@ -302,6 +314,14 @@ interface AskDetails {
 
 function askDetails(conversationId: string | null, status: AskDetails["status"]): AskDetails {
 	return { conversationId, status };
+}
+
+function refuseBackground(reason: BeginRefusal["reason"]) {
+	const text =
+		reason === "concurrency"
+			? `${MAX_CONCURRENT} background runs are already in flight. Stop one with /antigravity-acp stop <runId>, or call again without background.`
+			: "background runs are shutting down; call again after the session settles.";
+	return { content: [{ type: "text" as const, text }], details: askDetails(null, "refused"), isError: true };
 }
 
 /** Removes a transcript file once the run that used it has settled. */
@@ -324,7 +344,7 @@ interface RunOutcome {
 /** Whole transcript, for `includeContext: "full"`. Bounded by a hard safety cap. */
 export function buildConversationTranscript(ctx: ExtensionToolContext, maxChars = 400_000): string {
 	try {
-		const entries = ctx.sessionManager.getEntries() as unknown[];
+		const entries = activeEntries(ctx);
 		const lines = entries.map(entryText).filter((line): line is string => Boolean(line));
 		let transcript = lines.join("\n\n");
 		if (transcript.length > maxChars) transcript = `${transcript.slice(0, maxChars)}\n\n[transcript truncated]`;
@@ -388,7 +408,7 @@ function startAgy(input: StartInput): { done: Promise<RunOutcome>; handle: RunHa
 		if (process.platform === "win32") {
 			try {
 				// "exit" handlers cannot wait for an async spawn.
-				const result = spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+				const result = spawnSync(taskkillBinary(), ["/PID", String(pid), "/T", "/F"], {
 					windowsHide: true,
 					timeout: 1_000,
 					stdio: "ignore",
@@ -527,6 +547,12 @@ export function registerAskTool(pi: ExtensionAPI, registry: BackgroundRegistry =
 				};
 			}
 
+			if (background) {
+				// Refuse before writing a transcript or spawning a real agy.
+				const allowed = registry.canBegin();
+				if (!allowed.ok) return refuseBackground(allowed.reason);
+			}
+
 			let prompt = params.prompt;
 			let contextPath: string | undefined;
 			if (params.includeContext === "digest") {
@@ -545,15 +571,21 @@ export function registerAskTool(pi: ExtensionAPI, registry: BackgroundRegistry =
 			}
 
 			const cwd = params.cwd?.trim() || ctx.cwd || process.cwd();
-			const run = startAgy({
-				prompt,
-				model: params.model?.trim() || undefined,
-				cwd,
-				conversationId: params.conversationId?.trim() || undefined,
-				mode: params.mode,
-				readonly,
-				signal: background ? undefined : signal,
-			});
+			let run: ReturnType<typeof startAgy>;
+			try {
+				run = startAgy({
+					prompt,
+					model: params.model?.trim() || undefined,
+					cwd,
+					conversationId: params.conversationId?.trim() || undefined,
+					mode: params.mode,
+					readonly,
+					signal: background ? undefined : signal,
+				});
+			} catch (error) {
+				cleanupContextFile(contextPath);
+				throw error;
+			}
 
 			if (!background) {
 				const outcome = await run.done;
@@ -574,11 +606,7 @@ export function registerAskTool(pi: ExtensionAPI, registry: BackgroundRegistry =
 			if (!started.ok) {
 				run.handle.kill();
 				cleanupContextFile(contextPath);
-				const reason =
-					started.reason === "concurrency"
-						? `${MAX_CONCURRENT} background runs are already in flight. Stop one with /antigravity-acp stop <runId>, or call again without background.`
-						: "background runs are shutting down; call again after the session settles.";
-				return { content: [{ type: "text" as const, text: reason }], details: askDetails(null, "refused"), isError: true };
+				return refuseBackground(started.reason);
 			}
 
 			recordRunStart({
@@ -599,6 +627,8 @@ export function registerAskTool(pi: ExtensionAPI, registry: BackgroundRegistry =
 					durationMs: outcome.durationMs,
 					conversationId: outcome.conversationId,
 				});
+			}).catch(() => {
+				// Nothing awaits this chain, so an error here must not become an unhandledRejection.
 			});
 
 			return {

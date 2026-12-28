@@ -326,12 +326,17 @@ export async function tailTaskLog(id: number, lines = 40, maxBytes = 2048): Prom
 	return trimmed.slice(Math.max(0, trimmed.length - lines)).join("\n");
 }
 
+/** Absolute Windows directory, so system tools are never looked up in the cwd or PATH. */
+export function windowsRoot(): string {
+	return process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+}
+
 /** Open a path with the platform handler. */
 export async function openPath(target: string): Promise<void> {
 	const { spawn } = await import("node:child_process");
 	let command = "xdg-open";
 	if (process.platform === "darwin") command = "open";
-	else if (process.platform === "win32") command = "explorer";
+	else if (process.platform === "win32") command = path.join(windowsRoot(), "explorer.exe");
 	try {
 		const child = spawn(command, [target], { detached: true, stdio: "ignore" });
 		child.on("error", () => {

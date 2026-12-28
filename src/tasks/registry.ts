@@ -15,9 +15,9 @@ export interface BackgroundRun {
 	handle: RunHandle;
 }
 
-export type BeginResult =
-	| { ok: true; run: BackgroundRun }
-	| { ok: false; reason: "concurrency" | "disposed" };
+export type BeginRefusal = { ok: false; reason: "concurrency" | "disposed" };
+
+export type BeginResult = { ok: true; run: BackgroundRun } | BeginRefusal;
 
 export const MAX_CONCURRENT = 4;
 
@@ -52,14 +52,21 @@ export class BackgroundRegistry {
 	private sequence = 0;
 	private disposed = false;
 
+	/** Lets callers refuse a run before spawning anything; `begin` enforces the same rule. */
+	canBegin(): { ok: true } | BeginRefusal {
+		if (this.disposed) return { ok: false, reason: "disposed" };
+		if (this.activeCount() >= MAX_CONCURRENT) return { ok: false, reason: "concurrency" };
+		return { ok: true };
+	}
+
 	begin(input: {
 		prompt: string;
 		model?: string | undefined;
 		conversationId?: string | undefined;
 		handle: RunHandle;
 	}): BeginResult {
-		if (this.disposed) return { ok: false, reason: "disposed" };
-		if (this.activeCount() >= MAX_CONCURRENT) return { ok: false, reason: "concurrency" };
+		const allowed = this.canBegin();
+		if (!allowed.ok) return allowed;
 		this.sequence += 1;
 		const run: BackgroundRun = {
 			id: mintId(this.sequence),

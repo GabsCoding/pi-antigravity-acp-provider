@@ -82,11 +82,10 @@ function renameWithRetry(from: string, to: string): void {
 }
 
 function writeLedger(file: string, ledger: LedgerFile): void {
-	const dir = path.dirname(file);
-	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
 	const runs = ledger.runs.slice(-MAX_RECORDS);
 	try {
+		fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
 		fs.writeFileSync(tmp, `${JSON.stringify({ runs }, null, 2)}\n`, { mode: 0o600 });
 		renameWithRetry(tmp, file);
 	} catch {
