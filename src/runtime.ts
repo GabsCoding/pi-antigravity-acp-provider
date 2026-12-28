@@ -29,7 +29,7 @@ import {
 import { sessionFeatures, AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
 import { providerAcpDirectory, providerAcpEnvironment } from "./acp/credential-storage.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
-import { NATIVE_AUTH_GUIDANCE, nativeAgyPermissionPolicy, nativeAgySupportsMcpHttp, resolveNativeAgy } from "./acp/native-cli.js";
+import { NATIVE_AUTH_GUIDANCE, nativeAgyPermissionPolicy, nativeAgySupportsMcpHttp, provisionProfile, resolveNativeAgy } from "./acp/native-cli.js";
 import { contextOverflow, quotaExhaustion } from "./acp/quota.js";
 import { confirmsPermissionMode, permissionModeId, unsupportedPermissionMode } from "./acp/permission-policy.js";
 import { canonicalJson } from "./acp/runtime-manifest.js";
@@ -220,6 +220,8 @@ export class AntigravityRuntime {
 	private readonly idleMs: number;
 	private readonly metrics = new RuntimeMetrics();
 	private permissionMode: PermissionMode;
+	private provisionedPolicyEpoch = 0;
+	private readonly sessionProfiles = new Map<string, NativeProfile>();
 	private toolActivityMode: ToolActivityMode;
 	private quotaCache: { credentialId: string; snapshot: AntigravityQuotaSnapshot } | undefined;
 	private quotaInFlight: { epoch: number; credentialId: string; snapshot: Promise<AntigravityQuotaSnapshot> } | undefined;
@@ -263,6 +265,17 @@ export class AntigravityRuntime {
 		return nativeProfile(resolveConfigPath(), context ? trustedInstructions(context) : undefined);
 	}
 
+	private trackSessionProfile(key: string, profile: NativeProfile | undefined): void {
+		if (profile) this.sessionProfiles.set(key, profile);
+		else this.sessionProfiles.delete(key);
+	}
+
+	private cleanupEphemeralProfile(key: string): void {
+		if (key.startsWith("ephemeral:") && !this.bindings.has(key) && !this.busyKeys.has(key)) {
+			this.sessionProfiles.delete(key);
+		}
+	}
+
 	private effectivePermissionMode(profile?: NativeProfile): PermissionMode {
 		return profile?.forbidSkipPermissions ? "default" : this.permissionMode;
 	}
@@ -272,11 +285,16 @@ export class AntigravityRuntime {
 		for (const binding of this.resolvedBindings) {
 			if (binding.profile?.forbidSkipPermissions === true) return "default";
 		}
+		for (const profile of this.sessionProfiles.values()) {
+			if (profile.forbidSkipPermissions) return "default";
+		}
 		return this.permissionMode;
 	}
 
 	nativeCliCommand(): string | undefined {
-		return this.nativeCliPath === undefined ? undefined : resolveNativeAgy(this.nativeCliPath, "default", this.resolveProfile()).command;
+		if (this.nativeCliPath === undefined) return undefined;
+		const profile = this.resolveProfile() ?? nativeProfile();
+		return resolveNativeAgy(this.nativeCliPath, this.permissionMode, { ...profile, provision: false }).command;
 	}
 
 	stream(model: AntigravityModel, context: Context, options: SimpleStreamOptions = {}): PiEventWriter {
@@ -525,11 +543,32 @@ export class AntigravityRuntime {
 	}
 
 	setPermissionMode(mode: PermissionMode): Promise<void> {
-		if (this.resolveProfile()?.forbidSkipPermissions) mode = "default";
 		const change = this.modeChanges.then(async () => {
 			this.assertActive();
+			const previousMode = this.permissionMode;
+			const provisionedModeChanged = (previousMode === "yolo") !== (mode === "yolo");
+			if (provisionedModeChanged && this.usesNativeCli) {
+				const candidates: Array<NativeProfile | undefined> = [
+					this.resolveProfile(),
+					...[...this.resolvedBindings].map((binding) => binding.profile),
+					...this.sessionProfiles.values(),
+				];
+				const provisioned = new Map<string, NativeProfile>();
+				for (const profile of candidates) {
+					if (!profile?.provision || !profile.dir) continue;
+					provisioned.set(`${profile.dir}\0${profile.appDataDir}`, profile);
+				}
+				for (const profile of provisioned.values()) {
+					if (profile.dir) provisionProfile(profile.dir, profile.appDataDir, mode);
+				}
+			}
 			this.permissionMode = mode;
+			if (provisionedModeChanged) this.provisionedPolicyEpoch += 1;
 			await Promise.all([...this.resolvedBindings].map(async (binding) => {
+				if (provisionedModeChanged && binding.profile?.provision === true) {
+					await this.invalidateBinding(binding);
+					return;
+				}
 				const targetMode = this.effectivePermissionMode(binding.profile);
 				const acpPolicy = this.acpPermissionPolicy(targetMode);
 				if (binding.mode === targetMode && this.confirmedMode(binding) === targetMode) return;
@@ -617,6 +656,7 @@ export class AntigravityRuntime {
 
 	close(): Promise<void> {
 		this.disposed = true;
+		this.sessionProfiles.clear();
 		this.humans.clear();
 		return this.closePromise ??= this.closeBindings();
 	}
@@ -634,6 +674,7 @@ export class AntigravityRuntime {
 	/** Closes one Pi session's binding but keeps its saved record so a later turn can resume it. */
 	async closeSession(piSessionId: string): Promise<void> {
 		const key = `sid:${piSessionId}`;
+		this.sessionProfiles.delete(key);
 		this.bumpSessionEpoch(key);
 		this.humans.delete(piSessionId);
 		this.sessionCwds.delete(piSessionId);
@@ -695,6 +736,7 @@ export class AntigravityRuntime {
 			: (this.findContinuationKey(context) ?? `ephemeral:${crypto.randomUUID()}`);
 		const sessionEpoch = this.sessionEpoch(key);
 		this.retainBusyKey(key);
+		let busyReleased = false;
 		try {
 			if (this.ensureAgent && !this.usesNativeCli) await ensureAntigravityAcpReady();
 			await this.modeChanges;
@@ -1019,11 +1061,16 @@ export class AntigravityRuntime {
 				if (steering) await steering.catch(() => undefined);
 				release();
 				if (this.queues.get(key) === queue) this.queues.delete(key);
-				if (!persistent && !steering) await this.dropBinding(key, binding);
-				else if (this.bindings.size > this.maxBindings) void this.evictForCapacity();
+				if (!persistent && !steering) {
+					if (key.startsWith("ephemeral:")) {
+						this.releaseBusyKey(key);
+						busyReleased = true;
+					}
+					await this.dropBinding(key, binding);
+				} else if (this.bindings.size > this.maxBindings) void this.evictForCapacity();
 			}
 		} finally {
-			this.releaseBusyKey(key);
+			if (!busyReleased) this.releaseBusyKey(key);
 		}
 	}
 
@@ -1119,6 +1166,9 @@ export class AntigravityRuntime {
 		signal?: AbortSignal,
 	): Promise<Binding> {
 		const profile = this.resolveProfile(context);
+		const epoch = this.bindingEpoch;
+		const sessionEpoch = this.sessionEpoch(key);
+		this.trackSessionProfile(key, profile);
 		const credentialId = profile
 			? "native:" + createHash("sha256").update(JSON.stringify([this.nativeCliPath, profile, process.env.GEMINI_HOME])).digest("hex")
 			: credentialIdentity(apiKey);
@@ -1140,10 +1190,11 @@ export class AntigravityRuntime {
 		let created!: Promise<Binding>;
 		created = (async () => {
 			await this.evictForCapacity();
-			this.assertActive();
-			return this.createBinding(key, model, acpModelId, apiKey, credentialId, writer, context, created, signal, profile);
+			this.assertSessionEpoch(key, epoch, sessionEpoch);
+			return this.createBinding(key, model, acpModelId, apiKey, credentialId, writer, context, created, signal, profile, epoch, sessionEpoch);
 		})().catch((error) => {
 			if (this.bindings.get(key) === created) this.bindings.delete(key);
+			this.cleanupEphemeralProfile(key);
 			throw error;
 		});
 		this.bindings.set(key, created);
@@ -1152,25 +1203,28 @@ export class AntigravityRuntime {
 
 	private async createBinding(
 		key: string,
-		model: AntigravityModel,
+		_model: AntigravityModel,
 		acpModelId: string,
 		apiKey: string | undefined,
 		credentialId: string,
 		writer: PiEventWriter,
 		context: Context,
 		entryPromise: Promise<Binding>,
-		signal?: AbortSignal,
-		profile?: NativeProfile,
+		signal: AbortSignal | undefined,
+		profile: NativeProfile | undefined,
+		epoch: number,
+		sessionEpoch: number,
 	): Promise<Binding> {
 		const tools = context.tools ?? [];
 		const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
 		const cwd = (piSessionId ? this.sessionCwds.get(piSessionId) : undefined) ?? process.cwd();
 		let binding: Binding | undefined;
 		let bridge: PiMcpBridge | undefined;
-		const epoch = this.bindingEpoch;
-		const sessionEpoch = this.sessionEpoch(key);
+		this.assertSessionEpoch(key, epoch, sessionEpoch);
+		this.trackSessionProfile(key, profile);
+		const policyEpoch = this.provisionedPolicyEpoch;
 		const effectiveMode = this.effectivePermissionMode(profile);
-		const nativeMode = this.usesNativeCli ? effectiveMode : undefined;
+		const nativeMode = this.usesNativeCli ? this.permissionMode : undefined;
 		const connection = this.createConnection({
 			cwd,
 			handlers: {
@@ -1247,6 +1301,9 @@ export class AntigravityRuntime {
 			if (mode !== this.effectivePermissionMode(this.resolveProfile(context))) {
 				throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
 			}
+			if (profile?.provision && policyEpoch !== this.provisionedPolicyEpoch) {
+				throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
+			}
 			const createdBinding: Binding = {
 				features: sessionFeatures(initialize, mcpServers),
 				key,
@@ -1299,6 +1356,7 @@ export class AntigravityRuntime {
 				this.syncIdleCleanupTimer();
 				void bridge?.close().catch(() => undefined);
 				if (this.bindings.get(key) === entryPromise) this.bindings.delete(key);
+				this.cleanupEphemeralProfile(key);
 			}).catch(() => undefined);
 			return createdBinding;
 		} catch (error) {
@@ -1458,6 +1516,7 @@ export class AntigravityRuntime {
 		if (current && (entryPromise ? entryPromise === current : (await current.catch(() => undefined)) === binding && this.bindings.get(key) === current)) {
 			this.bindings.delete(key);
 		}
+		this.cleanupEphemeralProfile(key);
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
 		this.cleanupSpillFile(binding);
@@ -1576,7 +1635,8 @@ export class AntigravityRuntime {
 	): AntigravityAcpConnection {
 		this.assertActive();
 		if (this.logoutInFlight) throw new AntigravityAcpError("auth", "Antigravity ACP logout is in progress");
-		const nativeCli = this.nativeCliPath === undefined ? undefined : resolveNativeAgy(this.nativeCliPath, nativeMode, profile);
+		const mode = nativeMode ?? (profile?.provision ? this.permissionMode : "default");
+		const nativeCli = this.nativeCliPath === undefined ? undefined : resolveNativeAgy(this.nativeCliPath, mode, profile);
 		const env = nativeCli ? { ...options.env ?? process.env } : providerAcpEnvironment(options.env);
 		if (apiKey && isGoogleLoginMarker(apiKey)) delete env.GEMINI_API_KEY;
 		const connection = this.connectionFactory({ ...options, env, ...(nativeCli ? { nativeCli } : {}) });
@@ -1599,8 +1659,12 @@ export class AntigravityRuntime {
 
 	private releaseBusyKey(key: string): void {
 		const count = this.busyKeys.get(key) ?? 0;
-		if (count <= 1) this.busyKeys.delete(key);
-		else this.busyKeys.set(key, count - 1);
+		if (count <= 1) {
+			this.busyKeys.delete(key);
+			this.cleanupEphemeralProfile(key);
+		} else {
+			this.busyKeys.set(key, count - 1);
+		}
 	}
 
 	private assertSessionEpoch(key: string, epoch: number, sessionEpoch: number): void {

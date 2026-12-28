@@ -42,8 +42,19 @@ When `full-delegation` is active for a non-child process:
   }
   ```
 
-  For the managed profile, Antigravity-native direct project writes and commands are denied, while eager `pi-bridge` MCP tools are allowed.
-- **Restricted MCP bridge:** Pi mutating tools (`write`, `edit`, `bash`, `bash_background`, `codemode`) are excluded from the bridge, so Antigravity cannot call `bash_background` or `codemode` through MCP in this mode. Only safe core tools — `read`, `ls`, `grep`, `find`, `todo`, `ask_user_choice`, `ask_user_question`, `gentle_odd_phase`, `subagent_*`, `mem_*`, and `mcp__codegraph__*` — are eligible for the eager `pi-bridge` server; all other Pi tools stay on the lazy `pi-ext` server under plugin approval. The host review tools `gentle_review`, `gentle_review_run`, `gentle_review_scope`, `gentle_review_capture`, and `gentle_review_capture_group` are always excluded from MCP projection (matching those specific host tool names, not an arbitrary `gentle_review*` wildcard).
+  In `default` and `auto_edit` modes, `allow` contains only `mcp(pi-bridge/*)`. When provider `permissions` is `"yolo"`, `allow` contains both `mcp(pi-bridge/*)` and `mcp(pi-ext/*)`:
+
+  ```json
+  {
+    "permissions": {
+      "deny": ["write_file(*)", "command(*)"],
+      "allow": ["mcp(pi-bridge/*)", "mcp(pi-ext/*)"]
+    }
+  }
+  ```
+
+  For the managed profile, Antigravity-native direct project writes and commands are always denied. Eager `pi-bridge` MCP tools are always allowed, and `pi-ext` MCP tools — remaining bridged Pi tools outside the excluded mutating core tools (`write`, `edit`, `bash`, `bash_background`, `codemode`) — are auto-allowed only when provider `permissions` is `"yolo"`, avoiding repeated MCP confirmations while those mutating core tools remain excluded from both bridge servers.
+- **Restricted MCP bridge:** Pi mutating tools (`write`, `edit`, `bash`, `bash_background`, `codemode`) are excluded from both `pi-bridge` and `pi-ext`, so Antigravity cannot call `bash_background` or `codemode` through MCP in this mode. Only safe core tools — `read`, `ls`, `grep`, `find`, `todo`, `ask_user_choice`, `ask_user_question`, `gentle_odd_phase`, `subagent_*`, `mem_*`, and `mcp__codegraph__*` — are eligible for the eager `pi-bridge` server; remaining bridged Pi tools outside the excluded mutating core tools stay on the lazy `pi-ext` server, where `settings.json` allows `mcp(pi-ext/*)` only when provider `permissions` is `"yolo"` and otherwise leaves them under plugin approval. The host review tools `gentle_review`, `gentle_review_run`, `gentle_review_scope`, `gentle_review_capture`, and `gentle_review_capture_group` are always excluded from MCP projection (matching those specific host tool names, not an arbitrary `gentle_review*` wildcard).
 - **No permission bypass:** `--dangerously-skip-permissions` is never passed for a restricted `full-delegation` coordinator, regardless of the configured `permissions` value.
 - **Child workers:** a process started with `GENTLE_PI_AGENTS_CHILD=1` bypasses coordinator isolation and provisioning, so a delegated child worker can retain its own scoped permissions. Skip-permission launch flags remain forbidden for child profiles running in `full-delegation` or `organic` modes.
 
@@ -76,7 +87,7 @@ Available modes:
 Notes:
 
 - The provider uses a single-use, fail-closed permission broker for prompting modes. New and restored sessions must advertise and confirm the requested mode; unsupported modes fail closed with the advertised mode names rather than silently falling back. Failed mode switches or unexpected mode-change notifications close and invalidate the affected session.
-- `full-delegation` coordinators and child profiles in `full-delegation` or `organic` automatically suppress `--dangerously-skip-permissions`, even if `permissions` is `"yolo"`.
+- `full-delegation` coordinators and child profiles in `full-delegation` or `organic` automatically suppress `--dangerously-skip-permissions`, even if `permissions` is `"yolo"`. In `full-delegation`, provider `permissions: "yolo"` still denies native `write_file(*)` and `command(*)`; it only adds `mcp(pi-ext/*)` to the managed profile's `settings.json` allowlist so remaining bridged Pi tools on `pi-ext` do not repeatedly ask for confirmation.
 - Disabling ACP filesystem or terminal client callbacks is not a sandbox for Antigravity-native tools. Pi hooks govern tools routed through the `pi_` MCP namespace; native tools are governed by Antigravity policy and ACP permission requests.
 
 ## Lossless mid-session model switching and context continuity

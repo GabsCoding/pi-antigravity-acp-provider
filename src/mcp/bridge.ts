@@ -489,8 +489,10 @@ function packTools(tools: BridgeTool[], budget: number): { eager: BridgeTool[]; 
 
 function partitionTools(tools: BridgeTool[], restricted: boolean): { eager: BridgeTool[]; extra: BridgeTool[] } {
 	if (restricted) {
-		// In full-delegation only safe core tools may be auto-allowed via mcp(pi-bridge/*).
-		// Everything else, even when small, stays lazy on pi-ext under plugin approval.
+		// In full-delegation pi-bridge keeps compact eager safe-core tools while pi-ext holds
+		// overflow and remaining bridged tools outside the excluded mutating core tools.
+		// settings.json auto-allows mcp(pi-ext/*) only when provider permissions are "yolo";
+		// otherwise they stay under plugin approval.
 		const safe = tools.filter((tool) => isSafeCoreTool(tool.piName));
 		const packed = packTools(safe, EAGER_BRIDGE_BUDGET_BYTES);
 		const overflow = new Set(packed.overflow);

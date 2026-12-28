@@ -14,7 +14,7 @@ export function nativeAgyPermissionPolicy(mode: PermissionMode): { acpPolicy: Pe
 	return mode === "yolo" ? { acpPolicy: "default", skipPermissions: true } : { acpPolicy: mode, skipPermissions: false };
 }
 
-function provisionProfile(dir: string, appDataDir: string): void {
+export function provisionProfile(dir: string, appDataDir: string, mode: PermissionMode): void {
 	if (!/^[a-zA-Z0-9_-]+$/.test(appDataDir)) throw new Error("Invalid managed AGY_ACP_APP_DATA_DIR");
 	const folder = path.join(dir, appDataDir);
 	for (const target of [dir, folder]) {
@@ -24,7 +24,9 @@ function provisionProfile(dir: string, appDataDir: string): void {
 	}
 	const permissions = {
 		deny: ["write_file(*)", "command(*)"],
-		allow: ["mcp(pi-bridge/*)"],
+		allow: mode === "yolo"
+			? ["mcp(pi-bridge/*)", "mcp(pi-ext/*)"]
+			: ["mcp(pi-bridge/*)"],
 	};
 	const temp = path.join(folder, randomUUID());
 	fs.writeFileSync(temp, JSON.stringify({ permissions }), { mode: 0o600, flag: "wx" });
@@ -44,7 +46,7 @@ export function resolveNativeAgy(pathSetting: string, mode: PermissionMode = "de
 	}
 	const args = ["acp"];
 	if (profile.dir) {
-		if (profile.provision) provisionProfile(profile.dir, profile.appDataDir);
+		if (profile.provision) provisionProfile(profile.dir, profile.appDataDir, mode);
 		args.push("--gemini-dir", profile.dir, "--app-data-dir", profile.appDataDir);
 	}
 	if (!profile.forbidSkipPermissions && nativeAgyPermissionPolicy(mode).skipPermissions) args.push("--dangerously-skip-permissions");

@@ -420,6 +420,53 @@ describe("mutating Pi tool exclusion in full-delegation mode", () => {
 		}
 	});
 
+	it("keeps write, edit, bash, bash_background, and codemode off both pi-bridge and pi-ext while extra read-only tools land on pi-ext", async () => {
+		const mixedTools: Tool[] = ["read", "write", "edit", "bash", "bash_background", "codemode", "fetch_content", "get_search_content"].map((name) => ({
+			name,
+			description: `Tool ${name}`,
+			parameters: Type.Object({}),
+		}));
+		const onCall = vi.fn(async (_call: PiToolInvocation) => ({ content: [{ type: "text" as const, text: "ok" }] }));
+		const bridge = new PiMcpBridge({ tools: mixedTools, onCall, restricted: true });
+		expect(bridge.omissions).toEqual(mutatingOmissions);
+		const servers = await bridge.startAll();
+		expect(servers.map((server) => server.name)).toEqual(["pi-bridge", "pi-ext"]);
+		const byName = Object.fromEntries(servers.map((server) => {
+			if (!("url" in server)) throw new Error(`missing server ${server.name}`);
+			return [server.name, server];
+		}));
+		const connect = async (name: "pi-bridge" | "pi-ext") => {
+			const server = byName[name]!;
+			const client = new Client({ name: `restricted-${name}-test`, version: "1" }, { capabilities: {} });
+			const headers = Object.fromEntries(server.headers.map(({ name: headerName, value }) => [headerName, value]));
+			await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }) as Parameters<typeof client.connect>[0]);
+			return client;
+		};
+		const eagerClient = await connect("pi-bridge");
+		const extraClient = await connect("pi-ext");
+		try {
+			expect((await eagerClient.listTools()).tools.map((tool) => tool.name)).toEqual(["pi_read"]);
+			expect((await extraClient.listTools()).tools.map((tool) => tool.name)).toEqual([
+				"pi_fetch_content",
+				"pi_get_search_content",
+			]);
+			for (const client of [eagerClient, extraClient]) {
+				for (const name of ["pi_write", "pi_edit", "pi_bash", "pi_bash_background", "pi_codemode"]) {
+					const result = await client.callTool({ name, arguments: {} });
+					expect(result).toMatchObject({
+						isError: true,
+						content: [{ text: expect.stringContaining("Unknown or inactive Pi tool") }],
+					});
+				}
+			}
+			expect(onCall).not.toHaveBeenCalled();
+		} finally {
+			await eagerClient.close();
+			await extraClient.close();
+			await bridge.close();
+		}
+	});
+
 	it("keeps write, edit, bash, bash_background, and codemode exposed when not restricted", async () => {
 		expect(planToolProjection(toolset, false)).toEqual([]);
 		expect(planToolProjection(toolset)).toEqual([]);

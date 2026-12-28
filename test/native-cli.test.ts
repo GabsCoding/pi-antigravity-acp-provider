@@ -11,7 +11,7 @@ import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { NATIVE_AUTH_GUIDANCE, NATIVE_PROVIDER_ID } from "../src/acp/native-cli.js";
 import { createAntigravityProvider } from "../src/provider.js";
 import { projectModels, resolveAcpModelId } from "../src/models.js";
-import { AntigravityRuntime } from "../src/runtime.js";
+import { AntigravityRuntime, PERMISSION_RESULT_KIND } from "../src/runtime.js";
 import { runSetupWizard } from "../src/wizard.js";
 
 const model = { ...projectModels([{ modelId: "gemini-test", name: "Gemini Test" }])[0]!, provider: "antigravity-acp-cli" };
@@ -47,7 +47,7 @@ afterEach(async () => {
 	fs.rmSync(root, { recursive: true, force: true });
 });
 
-function installFakeCli(scenario: "native-cli" | "no-mcp" = "native-cli"): string {
+function installFakeCli(scenario: "native-cli" | "no-mcp" = "native-cli", allowProfileArgs = false): string {
 	const executable = path.join(root, "agy with spaces");
 	fs.writeFileSync(executable, `#!${process.execPath}
 const fs = require("node:fs");
@@ -56,7 +56,9 @@ fs.appendFileSync(${JSON.stringify(argvFile)}, JSON.stringify({
 	args, cwd: process.cwd(), home: process.env.GEMINI_HOME,
 	forceStorage: process.env.AGY_ACP_FORCE_FILE_STORAGE
 }) + "\\n");
-if (args[0] !== "acp" || args.length > 2 || (args.length === 2 && args[1] !== "--dangerously-skip-permissions")) process.exit(1);
+const profileArgs = args.length === 5 && args[1] === "--gemini-dir" && args[3] === "--app-data-dir";
+const baseArgs = args.length === 1 || (args.length === 2 && args[1] === "--dangerously-skip-permissions");
+if (args[0] !== "acp" || !(baseArgs || (${allowProfileArgs} && profileArgs))) process.exit(1);
 process.argv[2] = ${JSON.stringify(scenario)};
 import(${JSON.stringify(fixture)});
 `, { mode: 0o700 });
@@ -447,8 +449,512 @@ it("isolates the full-delegation parent even when yolo is configured", async () 
 	expect(fs.statSync(file).mode & 0o777).toBe(0o600);
 	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ permissions: {
 		deny: ["write_file(*)", "command(*)"],
+		allow: ["mcp(pi-bridge/*)", "mcp(pi-ext/*)"],
+	} });
+});
+
+it.each(["default", "auto_edit"] as const)("full-delegation settings allow only pi-bridge in %s mode", async (mode) => {
+	vi.stubEnv("AGY_ACP_CLI", process.execPath);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", "full-delegation");
+	const { resolveNativeAgy } = await import("../src/acp/native-cli.js");
+	const dir = path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation");
+	expect(resolveNativeAgy(process.execPath, mode).args).toEqual(["acp", "--gemini-dir", dir, "--app-data-dir", "antigravity-acp"]);
+	expect(JSON.parse(fs.readFileSync(path.join(dir, "antigravity-acp/settings.json"), "utf8"))).toEqual({ permissions: {
+		deny: ["write_file(*)", "command(*)"],
 		allow: ["mcp(pi-bridge/*)"],
 	} });
+});
+
+it.skipIf(process.platform === "win32")("provisions pi-ext for full-delegation yolo without skip permissions or overwriting settings", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", "full-delegation");
+	runtime = new AntigravityRuntime(undefined, "yolo");
+	const dir = path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation");
+	const file = path.join(dir, "antigravity-acp/settings.json");
+	const expectedSettings = { permissions: {
+		deny: ["write_file(*)", "command(*)"],
+		allow: ["mcp(pi-bridge/*)", "mcp(pi-ext/*)"],
+	} };
+	expect(runtime.nativeCliCommand()).toBe(executable);
+	expect(fs.existsSync(file)).toBe(false);
+
+	const result = await runtime.stream(model, {
+		messages: [{ role: "user", content: "hello", timestamp: 1 }],
+	}, { sessionId: "full-delegation-yolo" }).stream.result();
+	expect(result.stopReason).toBe("stop");
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(expectedSettings);
+	expect(records(argvFile).at(-1)?.args).toEqual(["acp", "--gemini-dir", dir, "--app-data-dir", "antigravity-acp"]);
+	expect(records(callsFile).find((call) => call.method === "session/prompt")?.mode).toBe("default");
+	expect((await runtime.snapshot()).processes[0]).toMatchObject({ confirmedPermissionMode: "default" });
+
+	await runtime.discoverModels(undefined);
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(expectedSettings);
+	expect(runtime.nativeCliCommand()).toBe(executable);
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(expectedSettings);
+});
+
+it.skipIf(process.platform === "win32")("updates full-delegation settings when permissions toggle between yolo and non-yolo", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", "full-delegation");
+	runtime = new AntigravityRuntime(undefined, "default");
+	const dir = path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation");
+	const file = path.join(dir, "antigravity-acp/settings.json");
+	const writeSettings = (allow: string[]) => ({ permissions: {
+		deny: ["write_file(*)", "command(*)"],
+		allow,
+	} });
+	const run = () => runtime!.stream(model, {
+		messages: [{ role: "user", content: "hello", timestamp: 1 }],
+	}, { sessionId: "full-delegation-toggle" }).stream.result();
+
+	expect((await run()).stopReason).toBe("stop");
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)"]));
+	expect((await runtime.snapshot()).bindings).toBe(1);
+
+	await runtime.setPermissionMode("yolo");
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)", "mcp(pi-ext/*)"]));
+	expect((await runtime.snapshot()).bindings).toBe(0);
+	expect(runtime.getPermissionMode()).toBe("default");
+
+	expect((await run()).stopReason).toBe("stop");
+	expect(records(argvFile).at(-1)?.args).toEqual(["acp", "--gemini-dir", dir, "--app-data-dir", "antigravity-acp"]);
+
+	await runtime.setPermissionMode("default");
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)"]));
+	expect((await runtime.snapshot()).bindings).toBe(0);
+});
+
+it.skipIf(process.platform === "win32")("rejects an in-flight full-delegation binding after yolo is revoked", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", "full-delegation");
+	let releaseInitialize!: () => void;
+	const initializeGate = new Promise<void>((resolve) => { releaseInitialize = resolve; });
+	let initializeStarted!: () => void;
+	const started = new Promise<void>((resolve) => { initializeStarted = resolve; });
+	const connections: AntigravityAcpConnection[] = [];
+	runtime = new AntigravityRuntime((options) => {
+		const connection = new AntigravityAcpConnection(options);
+		const initialize = connection.initialize.bind(connection);
+		connection.initialize = async (signal?: AbortSignal) => {
+			initializeStarted();
+			await initializeGate;
+			return initialize(signal);
+		};
+		connections.push(connection);
+		return connection;
+	}, "yolo");
+	const dir = path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation");
+	const file = path.join(dir, "antigravity-acp/settings.json");
+	const writeSettings = (allow: string[]) => ({ permissions: {
+		deny: ["write_file(*)", "command(*)"],
+		allow,
+	} });
+	const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+	const options = { sessionId: "inflight-revocation" };
+	const firstTurn = runtime.stream(model, { messages }, options).stream.result();
+	await started;
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)", "mcp(pi-ext/*)"]));
+
+	await runtime.setPermissionMode("default");
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)"]));
+	releaseInitialize();
+
+	const first = await firstTurn;
+	expect(first.stopReason).toBe("error");
+	expect(first.errorMessage).toContain("Permission mode changed during session setup");
+	expect((await runtime.snapshot()).bindings).toBe(0);
+	expect(connections[0]?.process.alive).toBe(false);
+
+	const second = await runtime.stream(model, {
+		messages: [...messages, { role: "user" as const, content: "retry", timestamp: 2 }],
+	}, options).stream.result();
+	expect(second.stopReason).toBe("stop");
+	expect(connections).toHaveLength(2);
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)"]));
+	expect(records(callsFile).find((call) => call.method === "session/prompt")?.mode).toBe("default");
+});
+
+it.skipIf(process.platform === "win32")("keeps permission mode unchanged when full-delegation provisioning fails and retries cleanly", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", "full-delegation");
+	runtime = new AntigravityRuntime(undefined, "yolo");
+	const dir = path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation");
+	const file = path.join(dir, "antigravity-acp/settings.json");
+	const writeSettings = (allow: string[]) => ({ permissions: {
+		deny: ["write_file(*)", "command(*)"],
+		allow,
+	} });
+	const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+	expect((await runtime.stream(model, { messages }, { sessionId: "provision-failure" }).stream.result()).stopReason).toBe("stop");
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)", "mcp(pi-ext/*)"]));
+	expect((await runtime.snapshot()).bindings).toBe(1);
+
+	fs.rmSync(file);
+	fs.mkdirSync(file);
+	await expect(runtime.setPermissionMode("default")).rejects.toThrow();
+	expect((await runtime.snapshot()).bindings).toBe(1);
+	fs.rmdirSync(file);
+
+	await runtime.setPermissionMode("default");
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)"]));
+	expect((await runtime.snapshot()).bindings).toBe(0);
+});
+
+it.skipIf(process.platform === "win32")("keeps marker-resolved full-delegation reported mode default until switching to organic", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+	vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+	vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+	const { saveOrchestratorMode } = await import("../src/config.js");
+	saveOrchestratorMode("auto");
+	runtime = new AntigravityRuntime(undefined, "default");
+	const fullMarker = "Intro\nYou are a COORDINATOR in full delegation mode:\nFollow the plan.";
+	const organicMarker = "Intro\nYou are a COORDINATOR who executes understood work inline.\nStay lean.";
+	const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+	const options = { sessionId: "marker-modes" };
+
+	const first = await runtime.stream(model, { systemPrompt: fullMarker, messages }, options).stream.result();
+	expect(first.stopReason).toBe("stop");
+	expect(runtime.getPermissionMode()).toBe("default");
+
+	await runtime.setPermissionMode("yolo");
+	expect((await runtime.snapshot()).bindings).toBe(0);
+	expect(runtime.getPermissionMode()).toBe("default");
+	expect((await runtime.snapshot()).permissionMode).toBe("default");
+
+	const second = await runtime.stream(model, {
+		systemPrompt: organicMarker,
+		messages: [...messages, first, { role: "user" as const, content: "next", timestamp: 2 }],
+	}, options).stream.result();
+	expect(second.stopReason).toBe("stop");
+	expect(runtime.getPermissionMode()).toBe("yolo");
+	expect((await runtime.snapshot()).permissionMode).toBe("yolo");
+});
+
+it.skipIf(process.platform === "win32")("rejects an in-flight full-delegation binding after an ABA permission toggle", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", "full-delegation");
+	let releaseInitialize!: () => void;
+	const initializeGate = new Promise<void>((resolve) => { releaseInitialize = resolve; });
+	let initializeStarted!: () => void;
+	const started = new Promise<void>((resolve) => { initializeStarted = resolve; });
+	const connections: AntigravityAcpConnection[] = [];
+	runtime = new AntigravityRuntime((options) => {
+		const connection = new AntigravityAcpConnection(options);
+		const initialize = connection.initialize.bind(connection);
+		connection.initialize = async (signal?: AbortSignal) => {
+			initializeStarted();
+			await initializeGate;
+			return initialize(signal);
+		};
+		connections.push(connection);
+		return connection;
+	}, "default");
+	const dir = path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation");
+	const file = path.join(dir, "antigravity-acp/settings.json");
+	const writeSettings = (allow: string[]) => ({ permissions: {
+		deny: ["write_file(*)", "command(*)"],
+		allow,
+	} });
+	const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+	const options = { sessionId: "inflight-aba" };
+	const firstTurn = runtime.stream(model, { messages }, options).stream.result();
+	await started;
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)"]));
+
+	await runtime.setPermissionMode("yolo");
+	await runtime.setPermissionMode("default");
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)"]));
+	releaseInitialize();
+
+	const first = await firstTurn;
+	expect(first.stopReason).toBe("error");
+	expect(first.errorMessage).toContain("Permission mode changed during session setup");
+	expect((await runtime.snapshot()).bindings).toBe(0);
+	expect(connections[0]?.process.alive).toBe(false);
+
+	const second = await runtime.stream(model, {
+		messages: [...messages, { role: "user" as const, content: "retry", timestamp: 2 }],
+	}, options).stream.result();
+	expect(second.stopReason).toBe("stop");
+	expect(connections).toHaveLength(2);
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)"]));
+});
+
+it.skipIf(process.platform === "win32")("rewrites marker-resolved full-delegation settings when revoking yolo during in-flight binding setup", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+	vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+	vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+	const { saveOrchestratorMode } = await import("../src/config.js");
+	saveOrchestratorMode("auto");
+	let releaseInitialize!: () => void;
+	const initializeGate = new Promise<void>((resolve) => { releaseInitialize = resolve; });
+	let initializeStarted!: () => void;
+	const started = new Promise<void>((resolve) => { initializeStarted = resolve; });
+	const connections: AntigravityAcpConnection[] = [];
+	runtime = new AntigravityRuntime((options) => {
+		const connection = new AntigravityAcpConnection(options);
+		const initialize = connection.initialize.bind(connection);
+		connection.initialize = async (signal?: AbortSignal) => {
+			initializeStarted();
+			await initializeGate;
+			return initialize(signal);
+		};
+		connections.push(connection);
+		return connection;
+	}, "yolo");
+	const dir = path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation");
+	const file = path.join(dir, "antigravity-acp/settings.json");
+	const writeSettings = (allow: string[]) => ({ permissions: {
+		deny: ["write_file(*)", "command(*)"],
+		allow,
+	} });
+	const fullMarker = "Intro\nYou are a COORDINATOR in full delegation mode:\nFollow the plan.";
+	const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+	const options = { sessionId: "inflight-marker-revocation" };
+	const firstTurn = runtime.stream(model, { systemPrompt: fullMarker, messages }, options).stream.result();
+	await started;
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(writeSettings(["mcp(pi-bridge/*)", "mcp(pi-ext/*)"]));
+
+	await runtime.setPermissionMode("default");
+	const rewritten = JSON.parse(fs.readFileSync(file, "utf8"));
+	releaseInitialize();
+	expect(rewritten).toEqual(writeSettings(["mcp(pi-bridge/*)"]));
+
+	const first = await firstTurn;
+	expect(first.stopReason).toBe("error");
+	expect(first.errorMessage).toContain("Permission mode changed during session setup");
+	expect((await runtime.snapshot()).bindings).toBe(0);
+	expect(connections[0]?.process.alive).toBe(false);
+});
+
+it.skipIf(process.platform === "win32")("keeps restricted reported mode across organic sessions until the restricted session closes", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+	vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+	vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+	const { saveOrchestratorMode } = await import("../src/config.js");
+	saveOrchestratorMode("auto");
+	runtime = new AntigravityRuntime(undefined, "yolo");
+	const fullMarker = "Intro\nYou are a COORDINATOR in full delegation mode:\nFollow the plan.";
+	const organicMarker = "Intro\nYou are a COORDINATOR who executes understood work inline.\nStay lean.";
+
+	const firstA = await runtime.stream(model, {
+		systemPrompt: fullMarker,
+		messages: [{ role: "user", content: "hello A", timestamp: 1 }],
+	}, { sessionId: "A" }).stream.result();
+	expect(firstA.stopReason).toBe("stop");
+	const firstB = await runtime.stream(model, {
+		systemPrompt: organicMarker,
+		messages: [{ role: "user", content: "hello B", timestamp: 1 }],
+	}, { sessionId: "B" }).stream.result();
+	expect(firstB.stopReason).toBe("stop");
+	expect(runtime.getPermissionMode()).toBe("default");
+
+	await runtime.setPermissionMode("default");
+	await runtime.setPermissionMode("yolo");
+	expect(runtime.getPermissionMode()).toBe("default");
+	const file = path.join(root, "pi", "antigravity-acp-provider", "profiles", "full-delegation", "antigravity-acp", "settings.json");
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ permissions: {
+		deny: ["write_file(*)", "command(*)"],
+		allow: ["mcp(pi-bridge/*)", "mcp(pi-ext/*)"],
+	} });
+
+	const secondB = await runtime.stream(model, {
+		systemPrompt: organicMarker,
+		messages: [
+			{ role: "user", content: "hello B", timestamp: 1 },
+			firstB,
+			{ role: "user", content: "next B", timestamp: 2 },
+		],
+	}, { sessionId: "B" }).stream.result();
+	expect(secondB.stopReason).toBe("stop");
+	expect(runtime.getPermissionMode()).toBe("default");
+
+	await runtime.closeSession("A");
+	expect(runtime.getPermissionMode()).toBe("yolo");
+});
+
+it.skipIf(process.platform === "win32")("drops restricted ephemeral profiles after a successful turn", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+	vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+	vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+	const { saveOrchestratorMode } = await import("../src/config.js");
+	saveOrchestratorMode("auto");
+	runtime = new AntigravityRuntime(undefined, "yolo");
+	const fullMarker = "Intro\nYou are a COORDINATOR in full delegation mode:\nFollow the plan.";
+
+	const result = await runtime.stream(model, {
+		systemPrompt: fullMarker,
+		messages: [{ role: "user", content: "hello ephemeral", timestamp: 1 }],
+	}).stream.result();
+	expect(result.stopReason).toBe("stop");
+	expect((await runtime.snapshot()).bindings).toBe(0);
+	expect(runtime.getPermissionMode()).toBe("yolo");
+});
+
+it.skipIf(process.platform === "win32")("drops restricted ephemeral profiles after rejected binding creation", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+	vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+	vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+	const { saveOrchestratorMode } = await import("../src/config.js");
+	saveOrchestratorMode("auto");
+	const connections: AntigravityAcpConnection[] = [];
+	runtime = new AntigravityRuntime((options) => {
+		const connection = new AntigravityAcpConnection(options);
+		connection.initialize = async () => { throw new Error("ephemeral setup rejected"); };
+		connections.push(connection);
+		return connection;
+	}, "yolo");
+	const fullMarker = "Intro\nYou are a COORDINATOR in full delegation mode:\nFollow the plan.";
+
+	const result = await runtime.stream(model, {
+		systemPrompt: fullMarker,
+		messages: [{ role: "user", content: "hello rejected", timestamp: 1 }],
+	}).stream.result();
+	expect(result.stopReason).toBe("error");
+	expect(result.errorMessage).toContain("ephemeral setup rejected");
+	expect(connections).toHaveLength(1);
+	expect(connections[0]?.process.alive).toBe(false);
+	expect((await runtime.snapshot()).bindings).toBe(0);
+	expect(runtime.getPermissionMode()).toBe("yolo");
+});
+
+it.skipIf(process.platform === "win32")("cleans restricted ephemeral profile when a steered binding's process exits", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+	vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+	vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+	const { saveOrchestratorMode } = await import("../src/config.js");
+	saveOrchestratorMode("auto");
+	let cancelRequested = false;
+	let releaseCancel!: () => void;
+	const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+	const connections: AntigravityAcpConnection[] = [];
+	runtime = new AntigravityRuntime((options) => {
+		const connection = new AntigravityAcpConnection(options);
+		if (connections.length === 0) {
+			const cancel = connection.cancel.bind(connection);
+			connection.cancel = async (sessionId: string) => {
+				cancelRequested = true;
+				await cancelGate;
+				await cancel(sessionId);
+			};
+		}
+		connections.push(connection);
+		return connection;
+	}, "yolo", undefined, { idleMs: 60_000 });
+	const fullMarker = "Intro\nYou are a COORDINATOR in full delegation mode:\nFollow the plan.";
+	const original = { role: "user" as const, content: "permission", timestamp: 1 };
+	const first = await runtime.stream(model, {
+		systemPrompt: fullMarker,
+		messages: [original],
+	}).stream.result();
+	expect(first.stopReason).toBe("toolUse");
+	const call = first.content.find((block) => block.type === "toolCall");
+	if (!call) throw new Error("expected a permission tool call");
+	expect(connections).toHaveLength(1);
+	expect(connections[0]?.process.alive).toBe(true);
+	expect((await runtime.snapshot()).bindings).toBe(1);
+
+	const controller = new AbortController();
+	const steered = runtime.stream(model, {
+		systemPrompt: fullMarker,
+		messages: [original, first, {
+			role: "toolResult", toolCallId: call.id, toolName: call.name,
+			content: [{ type: "text", text: "Allow once" }], isError: false, timestamp: 2,
+			details: { kind: PERMISSION_RESULT_KIND, requestId: call.id, optionId: "allow-once", cancelled: false },
+		}, { role: "user", content: "Summarize instead.", timestamp: 3 }],
+	}, { signal: controller.signal }).stream.result();
+	try {
+		await vi.waitFor(() => expect(cancelRequested).toBe(true));
+		controller.abort();
+		releaseCancel();
+		const aborted = await steered;
+		expect(aborted.stopReason).toBe("aborted");
+		expect(aborted.content).toEqual([]);
+		await vi.waitFor(() => expect((runtime as unknown as { busyKeys: Map<string, number> }).busyKeys.size).toBe(0));
+		expect(connections).toHaveLength(1);
+		expect(connections[0]?.process.alive).toBe(true);
+		expect((await runtime.snapshot()).bindings).toBe(1);
+
+		await connections[0]!.process.close();
+		await vi.waitFor(async () => expect((await runtime!.snapshot()).bindings).toBe(0));
+		expect(runtime.getPermissionMode()).toBe("yolo");
+	} finally {
+		releaseCancel();
+	}
+});
+
+it.skipIf(process.platform === "win32")("fails closed when closeSession races a pending capacity eviction", async () => {
+	const executable = installFakeCli("native-cli", true);
+	vi.stubEnv("AGY_ACP_CLI", executable);
+	vi.stubEnv("AGY_ACP_ORCHESTRATOR_MODE", undefined);
+	vi.stubEnv("AGY_ACP_GEMINI_DIR", undefined);
+	vi.stubEnv("GENTLE_PI_AGENTS_CHILD", undefined);
+	const { saveOrchestratorMode } = await import("../src/config.js");
+	saveOrchestratorMode("auto");
+	let releaseEviction!: () => void;
+	const evictionGate = new Promise<void>((resolve) => { releaseEviction = resolve; });
+	let closeRequested = false;
+	let gateFirstClose = true;
+	const connections: AntigravityAcpConnection[] = [];
+	runtime = new AntigravityRuntime((options) => {
+		const connection = new AntigravityAcpConnection(options);
+		if (gateFirstClose) {
+			gateFirstClose = false;
+			const close = connection.close.bind(connection);
+			connection.close = async () => {
+				closeRequested = true;
+				await evictionGate;
+				await close();
+			};
+		}
+		connections.push(connection);
+		return connection;
+	}, "yolo", undefined, { maxBindings: 1, idleMs: 60_000 });
+	const fullMarker = "Intro\nYou are a COORDINATOR in full delegation mode:\nFollow the plan.";
+
+	const old = await runtime.stream(model, {
+		messages: [{ role: "user", content: "hello old", timestamp: 1 }],
+	}, { sessionId: "old" }).stream.result();
+	expect(old.stopReason).toBe("stop");
+	await vi.waitFor(() => expect((runtime as unknown as { busyKeys: Map<string, number> }).busyKeys.size).toBe(0));
+	expect((await runtime.snapshot()).bindings).toBe(1);
+
+	const pendingA = runtime.stream(model, {
+		systemPrompt: fullMarker,
+		messages: [{ role: "user", content: "hello A", timestamp: 1 }],
+	}, { sessionId: "A" }).stream.result();
+	try {
+		await vi.waitFor(() => expect(closeRequested).toBe(true));
+		const closing = runtime.closeSession("A");
+		releaseEviction();
+		await closing;
+		const resultA = await pendingA;
+		expect(resultA.stopReason).toBe("error");
+		expect(resultA.errorMessage).toContain("closed during setup");
+		expect(connections).toHaveLength(1);
+		expect(connections[0]?.process.alive).toBe(false);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(runtime.getPermissionMode()).toBe("yolo");
+	} finally {
+		releaseEviction();
+	}
 });
 
 it.each(["full-delegation", "organic"])("keeps %s workers out of the parent profile and yolo", async (mode) => {
