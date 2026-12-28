@@ -5,16 +5,26 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
+import { redactSecrets } from "../acp/errors.js";
 import { loadConfig } from "../config.js";
 import { deliverBackgroundResult } from "./deliver.js";
 import { forgetRun, recordRunStart } from "./ledger.js";
-import { backgroundRuns, MAX_CONCURRENT, type RunHandle } from "./registry.js";
+import {
+	backgroundRuns,
+	MAX_CONCURRENT,
+	type BackgroundRegistry,
+	type RunHandle,
+} from "./registry.js";
 
 export const ASK_TOOL_NAME = "ask_antigravity";
 
 const MAX_CAPTURE_BYTES = 1_000_000;
 const KILL_GRACE_MS = 5_000;
 const DIGEST_MAX_CHARS = 8_000;
+const TRUNCATED_MARKER = "\n[output truncated]";
+const TRUNCATED_MARKER_BYTES = Buffer.byteLength(TRUNCATED_MARKER, "utf8");
+const hardKillTimers = new WeakMap<ChildProcess, ReturnType<typeof setTimeout>>();
+const signaledGroups = new WeakMap<ChildProcess, number>();
 
 export type AgyMode = "accept-edits" | "auto" | "plan";
 export type IncludeContext = "none" | "digest" | "full";
@@ -24,32 +34,178 @@ function agyBinary(): string {
 	return override && override.length > 0 ? override : "agy";
 }
 
+function trimIncompleteUtf8(buffer: Buffer): Buffer {
+	let index = buffer.length - 1;
+	let continuation = 0;
+	while (index >= 0 && (buffer[index]! & 0xc0) === 0x80 && continuation < 3) {
+		index -= 1;
+		continuation += 1;
+	}
+	if (index < 0) return buffer;
+	const lead = buffer[index]!;
+	let needed = 1;
+	if ((lead & 0x80) === 0) needed = 1;
+	else if ((lead & 0xe0) === 0xc0) needed = 2;
+	else if ((lead & 0xf0) === 0xe0) needed = 3;
+	else if ((lead & 0xf8) === 0xf0) needed = 4;
+	return buffer.length - index < needed ? buffer.subarray(0, index) : buffer;
+}
+
 function cap(text: string): string {
-	if (text.length <= MAX_CAPTURE_BYTES) return text;
-	return `${text.slice(0, MAX_CAPTURE_BYTES)}\n[output truncated]`;
+	if (Buffer.byteLength(text, "utf8") <= MAX_CAPTURE_BYTES) return text;
+	const budget = Math.max(0, MAX_CAPTURE_BYTES - TRUNCATED_MARKER_BYTES);
+	const safe = trimIncompleteUtf8(Buffer.from(text, "utf8").subarray(0, budget)).toString("utf8");
+	return `${safe}${TRUNCATED_MARKER}`;
+}
+
+interface BoundedCapture {
+	append(chunk: Buffer | string): void;
+	text(): string;
+	truncated(): boolean;
+}
+
+function createCapture(limit = MAX_CAPTURE_BYTES): BoundedCapture {
+	const chunks: Buffer[] = [];
+	let bytes = 0;
+	let truncated = false;
+	return {
+		append(chunk) {
+			if (truncated) return;
+			const buffer = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+			if (buffer.length === 0) return;
+			const remaining = limit - bytes;
+			if (buffer.length <= remaining) {
+				chunks.push(buffer);
+				bytes += buffer.length;
+				return;
+			}
+			if (remaining > 0) {
+				const prefix = trimIncompleteUtf8(buffer.subarray(0, remaining));
+				if (prefix.length > 0) {
+					chunks.push(Buffer.from(prefix));
+					bytes += prefix.length;
+				}
+			}
+			truncated = true;
+		},
+		truncated: () => truncated,
+		text() {
+			const full = trimIncompleteUtf8(Buffer.concat(chunks, bytes));
+			if (!truncated) return full.toString("utf8");
+			const budget = Math.max(0, limit - TRUNCATED_MARKER_BYTES);
+			const base = full.length > budget ? trimIncompleteUtf8(full.subarray(0, budget)) : full;
+			return `${base.toString("utf8")}${TRUNCATED_MARKER}`;
+		},
+	};
+}
+
+function clearHardKillTimer(child: ChildProcess): void {
+	const timer = hardKillTimers.get(child);
+	if (!timer) return;
+	clearTimeout(timer);
+	hardKillTimers.delete(child);
+}
+
+function scheduleHardKill(child: ChildProcess, action: () => void): void {
+	clearHardKillTimer(child);
+	const timer = setTimeout(() => {
+		hardKillTimers.delete(child);
+		action();
+	}, KILL_GRACE_MS);
+	(timer as { unref?: () => void }).unref?.();
+	hardKillTimers.set(child, timer);
+}
+
+function processGroupAlive(pid: number): boolean {
+	try {
+		process.kill(-pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+function releaseHardKillTimerOnClose(child: ChildProcess): void {
+	const groupPid = signaledGroups.get(child);
+	if (groupPid !== undefined && process.platform !== "win32" && processGroupAlive(groupPid)) {
+		// The direct child exited, but descendants survive in the detached group; keep the timer.
+		return;
+	}
+	signaledGroups.delete(child);
+	clearHardKillTimer(child);
+}
+
+function killWindowsTree(child: ChildProcess, pid: number): void {
+	let fellBack = false;
+	const fallback = () => {
+		if (fellBack) return;
+		fellBack = true;
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// already gone
+		}
+	};
+	let spawned = false;
+	try {
+		const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+			stdio: "ignore",
+			windowsHide: true,
+		});
+		spawned = true;
+		killer.on("error", fallback);
+		killer.on("close", (code) => {
+			if (code !== 0) fallback();
+		});
+	} catch {
+		// fall back to the direct child kill below
+	}
+	if (!spawned) fallback();
 }
 
 /** Stops the whole process tree, not just the direct child. */
 function killTree(child: ChildProcess): void {
 	const pid = child.pid;
 	if (pid === undefined) return;
+	if (process.platform === "win32") {
+		killWindowsTree(child, pid);
+		scheduleHardKill(child, () => {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// already gone
+			}
+		});
+		return;
+	}
+	let groupSignaled = false;
 	try {
 		process.kill(-pid, "SIGTERM");
+		groupSignaled = true;
+		signaledGroups.set(child, pid);
 	} catch {
+		// Group signaling is unavailable when the child is not its own group leader.
+	}
+	if (!groupSignaled) {
 		try {
 			child.kill("SIGTERM");
 		} catch {
 			// already gone
 		}
 	}
-	const timer: unknown = setTimeout(() => {
+	scheduleHardKill(child, () => {
+		signaledGroups.delete(child);
 		try {
 			process.kill(-pid, "SIGKILL");
 		} catch {
 			// already gone
 		}
-	}, KILL_GRACE_MS);
-	(timer as { unref?: () => void }).unref?.();
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// already gone
+		}
+	});
 }
 
 interface AgyJsonOutput {
@@ -63,8 +219,14 @@ function parseAgyJson(stdout: string): AgyJsonOutput | undefined {
 	const text = stdout.trim();
 	if (!text.startsWith("{")) return undefined;
 	try {
-		const parsed = JSON.parse(text) as AgyJsonOutput;
-		return typeof parsed === "object" && parsed !== null ? parsed : undefined;
+		const parsed = JSON.parse(text) as unknown;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		const record = parsed as Record<string, unknown>;
+		const result: AgyJsonOutput = {};
+		if (typeof record.conversation_id === "string") result.conversation_id = record.conversation_id;
+		if (typeof record.status === "string") result.status = record.status;
+		if (typeof record.response === "string") result.response = record.response;
+		return result;
 	} catch {
 		return undefined;
 	}
@@ -184,13 +346,56 @@ function startAgy(input: StartInput): { child: ChildProcess; done: Promise<RunOu
 		detached: true,
 		shell: false,
 	});
-	let stdout = "";
-	let stderr = "";
-	child.stdout?.on("data", (chunk: Buffer) => {
-		stdout += chunk.toString("utf8");
+	const stdout = createCapture();
+	const stderr = createCapture();
+	child.stdout?.on("data", (chunk: Buffer | string) => stdout.append(chunk));
+	child.stderr?.on("data", (chunk: Buffer | string) => stderr.append(chunk));
+	const onProcessExit = () => {
+		const pid = child.pid;
+		if (pid === undefined) return;
+		if (process.platform === "win32") {
+			killWindowsTree(child, pid);
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// already gone
+			}
+			return;
+		}
+		try {
+			process.kill(-pid, "SIGTERM");
+		} catch {
+			// already gone
+		}
+		try {
+			process.kill(-pid, "SIGKILL");
+		} catch {
+			// already gone
+		}
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// already gone
+		}
+	};
+	process.once("exit", onProcessExit);
+	let detachAbort = () => {};
+	if (input.signal) {
+		const signal = input.signal;
+		const onAbort = () => killTree(child);
+		detachAbort = () => signal.removeEventListener("abort", onAbort);
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+	}
+	const removeExitHook = () => process.removeListener("exit", onProcessExit);
+	child.once("close", () => {
+		detachAbort();
+		releaseHardKillTimerOnClose(child);
+		removeExitHook();
 	});
-	child.stderr?.on("data", (chunk: Buffer) => {
-		stderr += chunk.toString("utf8");
+	child.once("error", () => {
+		detachAbort();
+		removeExitHook();
 	});
 	const done = new Promise<RunOutcome>((resolve) => {
 		let settled = false;
@@ -199,25 +404,28 @@ function startAgy(input: StartInput): { child: ChildProcess; done: Promise<RunOu
 			settled = true;
 			resolve({ status, text: cap(text), conversationId, durationMs: Date.now() - startedMs });
 		};
-		child.on("error", (error: Error) => finish("error", error.message));
+		child.on("error", (error: Error) => finish("error", redactSecrets(error.message)));
 		child.on("close", (code: number | null) => {
-			const parsed = parseAgyJson(stdout);
+			const stdoutText = stdout.text();
+			const stderrText = stderr.text();
+			const parsed = parseAgyJson(stdoutText);
+			if (!parsed && stdout.truncated() && stdoutText.trimStart().startsWith("{")) {
+				// The envelope's status is lost, so a fragment must never pass as an answer.
+				const reason = `agy JSON result was truncated at ${MAX_CAPTURE_BYTES} bytes and could not be decoded (exit code ${code ?? "unknown"})`;
+				finish("error", `${reason}\n${redactSecrets(stderrText)}`.trim());
+				return;
+			}
 			const conversationId = parsed?.conversation_id;
-			const body = parsed?.response?.trim() || stdout.trim() || stderr.trim();
+			const body = parsed?.response?.trim() || stdoutText.trim() || redactSecrets(stderrText.trim());
 			const failed = code !== 0 || (parsed?.status !== undefined && parsed.status !== "SUCCESS");
 			if (!failed) finish("ok", body, conversationId);
-			else finish("error", body || `agy exited with code ${code ?? "unknown"}`, conversationId);
+			else finish("error", redactSecrets(body) || `agy exited with code ${code ?? "unknown"}`, conversationId);
 		});
 	});
-	if (input.signal) {
-		const onAbort = () => killTree(child);
-		if (input.signal.aborted) onAbort();
-		else input.signal.addEventListener("abort", onAbort, { once: true });
-	}
 	return { child, done, handle: { kill: () => killTree(child) } };
 }
 
-export function registerAskTool(pi: ExtensionAPI): void {
+export function registerAskTool(pi: ExtensionAPI, registry: BackgroundRegistry = backgroundRuns): void {
 	pi.registerTool({
 		name: ASK_TOOL_NAME,
 		label: "Ask Antigravity",
@@ -313,7 +521,7 @@ export function registerAskTool(pi: ExtensionAPI): void {
 				};
 			}
 
-			const started = backgroundRuns.begin({
+			const started = registry.begin({
 				prompt: params.prompt,
 				model: params.model?.trim() || undefined,
 				handle: run.handle,
@@ -336,7 +544,7 @@ export function registerAskTool(pi: ExtensionAPI): void {
 
 			void run.done.then((outcome) => {
 				cleanupContextFile(contextPath);
-				if (!backgroundRuns.settle(started.run.id)) return;
+				if (!registry.settle(started.run.id)) return;
 				forgetRun(started.run.id);
 				deliverBackgroundResult(pi, {
 					runId: started.run.id,
@@ -352,7 +560,7 @@ export function registerAskTool(pi: ExtensionAPI): void {
 				content: [
 					{
 						type: "text" as const,
-						text: `Started ${started.run.id} in the background (${backgroundRuns.activeCount()}/${MAX_CONCURRENT} running). The answer will arrive as a message; stop it with /antigravity-acp stop ${started.run.id}.`,
+						text: `Started ${started.run.id} in the background (${registry.activeCount()}/${MAX_CONCURRENT} running). The answer will arrive as a message; stop it with /antigravity-acp stop ${started.run.id}.`,
 					},
 				],
 				details: askDetails(null, "running"),

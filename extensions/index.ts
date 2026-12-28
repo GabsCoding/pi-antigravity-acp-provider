@@ -15,7 +15,7 @@ import {
 	renderTaskTail,
 	stopRuns,
 } from "../src/tasks/commands.js";
-import { backgroundRuns } from "../src/tasks/registry.js";
+import { BackgroundRegistry, withBackgroundRegistry } from "../src/tasks/registry.js";
 
 import { describeCredentialStorage, providerAcpEnvironment } from "../src/acp/credential-storage.js";
 import { errorMessage } from "../src/acp/errors.js";
@@ -76,6 +76,7 @@ export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: AntigravityConnectionFactory): void {
 	const shared = acquireSharedRuntime(connectionFactory);
 	const { runtime, provider } = shared;
+	const backgroundRuns = new BackgroundRegistry();
 	pi.registerProvider(provider);
 
 	function helperLoadout(names: string[], providerId: string | undefined): string[] {
@@ -210,11 +211,14 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				return;
 			}
 			if (command === "runs") {
-				ctx.ui.notify(renderRuns(), "info");
+				ctx.ui.notify(withBackgroundRegistry(backgroundRuns, renderRuns), "info");
 				return;
 			}
 			if (command === "stop" || command.startsWith("stop ")) {
-				ctx.ui.notify(stopRuns(command.slice("stop".length).trim() || undefined), "info");
+				ctx.ui.notify(
+					withBackgroundRegistry(backgroundRuns, () => stopRuns(command.slice("stop".length).trim() || undefined)),
+					"info",
+				);
 				return;
 			}
 			if (command === "readonly" || command.startsWith("readonly ")) {
@@ -451,7 +455,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			);
 		},
 	};
-	registerAskTool(pi);
+	registerAskTool(pi, backgroundRuns);
 	pi.registerCommand("antigravity-acp", commandDefinition);
 	pi.registerCommand("gemini-acp", {
 		...commandDefinition,
@@ -463,6 +467,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		backgroundRuns.reset();
 		runtime.enableHumanMessageTracking(ctx.sessionManager.getSessionId());
 		// A previous process may have died with background runs in flight.
 		try {

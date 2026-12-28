@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { resolveConfigRoot } from "../config.js";
+import { isActiveRun } from "./registry.js";
 
 /**
  * A background delegation outlives the turn that started it, but not the Pi
@@ -20,6 +21,7 @@ export interface RunRecord {
 	id: string;
 	prompt: string;
 	model?: string | undefined;
+	pid?: number | undefined;
 	startedAt: number;
 	status: RunStatus;
 }
@@ -53,6 +55,7 @@ function isRecord(value: unknown): value is RunRecord {
 		typeof record.id === "string" &&
 		typeof record.prompt === "string" &&
 		typeof record.startedAt === "number" &&
+		(record.pid === undefined || typeof record.pid === "number") &&
 		(record.status === "running" || record.status === "done" || record.status === "interrupted")
 	);
 }
@@ -88,6 +91,7 @@ export function recordRunStart(
 		id: record.id,
 		prompt: record.prompt,
 		model: record.model,
+		pid: process.pid,
 		startedAt: Date.now(),
 		status: "running",
 	});
@@ -102,15 +106,34 @@ export function recordRunFinished(id: string, file = resolveLedgerPath()): void 
 	writeLedger(file, ledger);
 }
 
+function processExists(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/** True when the run is active in this process or owned by another live process. */
+export function isRunOwnerAlive(record: Pick<RunRecord, "id" | "pid">): boolean {
+	if (isActiveRun(record.id)) return true;
+	if (typeof record.pid === "number" && record.pid !== process.pid && processExists(record.pid)) return true;
+	return false;
+}
+
 /**
- * Marks runs left "running" by a previous process as interrupted. Returns the
- * records that were interrupted, newest first, so the caller can report them.
+ * Marks runs left "running" by a dead process as interrupted. Runs still owned
+ * by a live sibling session or process are left untouched. Returns the records
+ * that were interrupted, newest first, so the caller can report them.
  */
 export function markInterruptedRuns(file = resolveLedgerPath()): RunRecord[] {
 	const ledger = readLedger(file);
 	const interrupted: RunRecord[] = [];
 	for (const run of ledger.runs) {
 		if (run.status !== "running") continue;
+		if (isRunOwnerAlive(run)) continue;
 		run.status = "interrupted";
 		interrupted.push(run);
 	}

@@ -21,6 +21,7 @@ import {
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
 const usageReply = fs.readFileSync(new URL("./fixtures/usage-reply.md", import.meta.url), "utf8");
+const ASK_TOOL = "ask_antigravity";
 const now = 1_800_000_000_000;
 const model: Model<"antigravity-acp"> = { id: "gemini-test", name: "Test", api: "antigravity-acp", provider: "antigravity-acp", baseUrl: "", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000000, maxTokens: 8192 };
 const user = (content: string, timestamp = 1): Context["messages"][number] => ({ role: "user", content, timestamp });
@@ -51,6 +52,12 @@ afterEach(async () => {
 	vi.unstubAllEnvs();
 	fs.rmSync(root, { recursive: true, force: true });
 });
+
+function writeFakeAgy(script: string): string {
+	const file = path.join(root, `fake-agy-${Math.random().toString(36).slice(2)}.mjs`);
+	fs.writeFileSync(file, `#!/usr/bin/env node\n${script}\n`, { mode: 0o755 });
+	return file;
+}
 
 // Pi loads each extension instance with a fresh module graph.
 async function load(sessionId: string, events?: FakeExtensionApi["api"]["events"]) {
@@ -279,6 +286,125 @@ describe("extension entry point", () => {
 		expect(connections).toHaveLength(0);
 	});
 
+	it("restores background runs after session_shutdown followed by session_start", async () => {
+		vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", writeFakeAgy("setInterval(() => {}, 1000);"));
+		const { pi, ctx } = await load("restart-session");
+		await pi.emit("session_shutdown", { reason: "new" }, ctx);
+		await pi.emit("session_start", {}, ctx);
+		const result = await pi.tools.get(ASK_TOOL)!.execute(
+			"call",
+			{ prompt: "after restart", background: true },
+			new AbortController().signal,
+			() => {},
+			ctx as never,
+		);
+		expect(result.isError).not.toBe(true);
+		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("Started bg_") });
+		await pi.commands.get("antigravity-acp")!.handler("stop", ctx as never);
+	});
+
+	it("does not mark a sibling session's live background run as interrupted on session_start", async () => {
+		vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", writeFakeAgy("setInterval(() => {}, 1000);"));
+		vi.resetModules();
+		const { registerAntigravityAcp } = await import("../extensions/index.js");
+		const register = (sessionId: string) => {
+			const pi = createFakeExtensionApi(registry);
+			registerAntigravityAcp(pi.api, (options) => {
+				const connection = new AntigravityAcpConnection({ ...options, command: process.execPath,
+					args: [fakeAgent], env: { ...options.env, FAKE_AGENT_LOG_FILE: log } });
+				connections.push(connection);
+				return connection;
+			});
+			const ctx = createFakeContext({ sessionId, cwd: root });
+			loaded.push({ pi, ctx });
+			return { pi, ctx };
+		};
+		const parent = register("parent");
+		await parent.pi.emit("session_start", {}, parent.ctx);
+		const result = await parent.pi.tools.get(ASK_TOOL)!.execute(
+			"call",
+			{ prompt: "secret live prompt", background: true },
+			new AbortController().signal,
+			() => {},
+			parent.ctx as never,
+		);
+		expect(result.isError).not.toBe(true);
+
+		const child = register("child");
+		await child.pi.emit("session_start", {}, child.ctx);
+
+		const notices = child.ctx.ui.notify.mock.calls.map(([message]) => String(message)).join("\n");
+		expect(notices).not.toContain("interrupted by a restart");
+		expect(notices).not.toContain("secret live prompt");
+		const { listRunRecords } = await import("../src/tasks/ledger.js");
+		expect(listRunRecords().find((record) => record.prompt === "secret live prompt")?.status).toBe("running");
+
+		await parent.pi.commands.get("antigravity-acp")!.handler("stop", parent.ctx as never);
+	});
+
+	it("does not mark a live sibling run interrupted across fresh module graphs in the same process", async () => {
+		vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", writeFakeAgy("setInterval(() => {}, 1000);"));
+		const parent = await load("parent");
+		const result = await parent.pi.tools.get(ASK_TOOL)!.execute(
+			"call",
+			{ prompt: "cross-graph live prompt", background: true },
+			new AbortController().signal,
+			() => {},
+			parent.ctx as never,
+		);
+		expect(result.isError).not.toBe(true);
+
+		const child = await load("child");
+		const notices = child.ctx.ui.notify.mock.calls.map(([message]) => String(message)).join("\n");
+		expect(notices).not.toContain("interrupted by a restart");
+		expect(notices).not.toContain("cross-graph live prompt");
+		const { listRunRecords } = await import("../src/tasks/ledger.js");
+		expect(listRunRecords().find((record) => record.prompt === "cross-graph live prompt")?.status).toBe("running");
+
+		await parent.pi.commands.get("antigravity-acp")!.handler("stop", parent.ctx as never);
+	});
+
+	it("keeps a sibling session's background runs alive when another session shuts down", async () => {
+		vi.stubEnv("PI_ANTIGRAVITY_AGY_BIN", writeFakeAgy("setInterval(() => {}, 1000);"));
+		vi.resetModules();
+		const { registerAntigravityAcp } = await import("../extensions/index.js");
+		const register = (sessionId: string) => {
+			const pi = createFakeExtensionApi(registry);
+			registerAntigravityAcp(pi.api, (options) => {
+				const connection = new AntigravityAcpConnection({ ...options, command: process.execPath,
+					args: [fakeAgent], env: { ...options.env, FAKE_AGENT_LOG_FILE: log } });
+				connections.push(connection);
+				return connection;
+			});
+			const ctx = createFakeContext({ sessionId, cwd: root });
+			loaded.push({ pi, ctx });
+			return { pi, ctx };
+		};
+		const parent = register("parent");
+		await parent.pi.emit("session_start", {}, parent.ctx);
+		const child = register("child");
+		await child.pi.emit("session_start", {}, child.ctx);
+
+		const result = await parent.pi.tools.get(ASK_TOOL)!.execute(
+			"call",
+			{ prompt: "long parent run", background: true },
+			new AbortController().signal,
+			() => {},
+			parent.ctx as never,
+		);
+		expect(result.isError).not.toBe(true);
+
+		await child.pi.emit("session_shutdown", { reason: "quit" }, child.ctx);
+
+		await parent.pi.commands.get("antigravity-acp")!.handler("runs", parent.ctx as never);
+		expect(parent.ctx.ui.notify.mock.calls.at(-1)?.[0]).toContain("long parent run");
+
+		await parent.pi.commands.get("antigravity-acp")!.handler("stop", parent.ctx as never);
+		expect(parent.ctx.ui.notify).toHaveBeenLastCalledWith("Stopped 1 background run(s).", "info");
+		const { listRunRecords } = await import("../src/tasks/ledger.js");
+		expect(listRunRecords()).toEqual([]);
+	});
+
 	it("keeps the parent session usable after a child instance shuts down", async () => {
 		await load("parent");
 		const child = await load("child");
@@ -339,8 +465,10 @@ describe("extension entry point", () => {
 		if (call?.type !== "toolCall") throw new Error("missing question tool call");
 		expect(call.name).toBe(QUESTION_TOOL_NAME);
 		const tool = pi.tools.get(QUESTION_TOOL_NAME)!;
-		ctx.ui.select.mockImplementation(async (_title: string, labels: string[]) => outcome === "cancelled" ? undefined
-			: labels.includes("2. Blue") ? "2. Blue" : "Submit answers");
+    ctx.ui.select.mockImplementation(async (_title: string, labels: string[]) => {
+			if (outcome === "cancelled") return undefined;
+			return labels.includes("2. Blue") ? "2. Blue" : "Submit answers";
+		});
 		Object.assign(ctx.ui, { input: vi.fn(async () => "") });
 		const result = outcome === "blocked" ? { content: [{ type: "text" as const, text: "Blocked" }], details: undefined }
 			: await tool.execute(call.id, call.arguments, undefined, undefined, { ...ctx, hasUI: outcome !== "headless" } as never);

@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { promises as fs } from "node:fs";
+import nodeFs, { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -272,20 +272,45 @@ export async function tailTaskLog(id: number, lines = 40, maxBytes = 2048): Prom
 	if (!isPathInside(realDir, realStateRoot) || !isPathInside(realFile, realStateRoot) || !isPathInside(realFile, realDir)) {
 		return undefined;
 	}
+	let fd: number | undefined;
 	let text: string;
 	try {
-		const handle = await fs.open(entry.file, "r");
-		try {
-			const start = Math.max(0, entry.bytes - maxBytes);
-			const length = entry.bytes - start;
-			const slice = Buffer.alloc(length);
-			await handle.read(slice, 0, length, start);
-			text = slice.toString("utf8");
-		} finally {
-			await handle.close();
+		const noFollow = nodeFs.constants.O_NOFOLLOW ?? 0;
+		fd = nodeFs.openSync(realFile, nodeFs.constants.O_RDONLY | noFollow);
+		const stat = nodeFs.fstatSync(fd);
+		if (!stat.isFile()) return undefined;
+		// Re-check containment and inode after opening so a swapped path cannot redirect the read.
+		const canonical = await realpathOrUndefined(realFile);
+		if (
+			!canonical ||
+			canonical !== realFile ||
+			!isPathInside(canonical, realStateRoot) ||
+			!isPathInside(canonical, realDir)
+		) {
+			return undefined;
 		}
+		const pathStat = await statOrUndefined(realFile);
+		if (!pathStat?.isFile() || pathStat.dev !== stat.dev || pathStat.ino !== stat.ino) return undefined;
+		const start = Math.max(0, stat.size - maxBytes);
+		const length = stat.size - start;
+		const slice = Buffer.alloc(length);
+		let read = 0;
+		while (read < length) {
+			const bytesRead = nodeFs.readSync(fd, slice, read, length - read, start + read);
+			if (bytesRead <= 0) break;
+			read += bytesRead;
+		}
+		text = read === length ? slice.toString("utf8") : slice.subarray(0, read).toString("utf8");
 	} catch {
 		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				nodeFs.closeSync(fd);
+			} catch {
+				// Best effort: the read result is already settled.
+			}
+		}
 	}
 	const trimmed = text.split("\n");
 	return trimmed.slice(Math.max(0, trimmed.length - lines)).join("\n");

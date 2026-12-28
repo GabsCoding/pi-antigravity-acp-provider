@@ -1,3 +1,5 @@
+import { forgetRun } from "./ledger.js";
+
 /** Something the registry can stop; injected so the registry stays testable. */
 export interface RunHandle {
 	kill(): void;
@@ -18,6 +20,18 @@ export type BeginResult =
 	| { ok: false; reason: "concurrency" | "disposed" };
 
 export const MAX_CONCURRENT = 4;
+
+// Pi can load sibling extensions with fresh module graphs in the same process, so the live id
+// index lives on globalThis while each BackgroundRegistry instance stays extension-local.
+const ACTIVE_RUN_IDS_KEY = Symbol.for("pi-antigravity-acp-provider:active-background-runs");
+// SAFETY: globalThis is shared across module graphs in this process, and this provider-unique
+// Symbol.for key is only ever written with a Set<string>.
+const globalSlots = globalThis as unknown as Record<symbol, Set<string> | undefined>;
+const activeRunIds = (globalSlots[ACTIVE_RUN_IDS_KEY] ??= new Set<string>());
+
+export function isActiveRun(id: string): boolean {
+	return activeRunIds.has(id);
+}
 
 function mintId(sequence: number): string {
 	const random = Math.floor(Math.random() * 0xffff_ffff)
@@ -56,6 +70,7 @@ export class BackgroundRegistry {
 			handle: input.handle,
 		};
 		this.runs.set(run.id, run);
+		activeRunIds.add(run.id);
 		return { ok: true, run };
 	}
 
@@ -64,6 +79,7 @@ export class BackgroundRegistry {
 		const run = this.runs.get(id);
 		if (!run || run.settled) return false;
 		run.settled = true;
+		activeRunIds.delete(id);
 		return true;
 	}
 
@@ -81,16 +97,26 @@ export class BackgroundRegistry {
 		return count;
 	}
 
+	private forget(id: string): void {
+		try {
+			forgetRun(id);
+		} catch {
+			// Ledger cleanup is advisory and must never block stopping a child.
+		}
+	}
+
 	/** Stops a run and settles it. Returns false when it was not running. */
 	stop(id: string): boolean {
 		const run = this.runs.get(id);
 		if (!run || run.settled) return false;
 		run.settled = true;
+		activeRunIds.delete(id);
 		try {
 			run.handle.kill();
 		} catch {
 			// A process that already exited is not an error here.
 		}
+		this.forget(id);
 		return true;
 	}
 
@@ -98,6 +124,7 @@ export class BackgroundRegistry {
 	disposeAll(): number {
 		let stopped = 0;
 		for (const run of this.runs.values()) {
+			activeRunIds.delete(run.id);
 			if (run.settled) continue;
 			run.settled = true;
 			try {
@@ -105,6 +132,7 @@ export class BackgroundRegistry {
 			} catch {
 				// ignore
 			}
+			this.forget(run.id);
 			stopped += 1;
 		}
 		this.disposed = true;
@@ -112,8 +140,19 @@ export class BackgroundRegistry {
 		return stopped;
 	}
 
-	/** Clears disposed state after a reload so a fresh instance can accept runs. */
+	/** Stops any leftover runs and clears disposed state after a session lifecycle reset. */
 	reset(): void {
+		for (const run of this.runs.values()) {
+			activeRunIds.delete(run.id);
+			if (run.settled) continue;
+			run.settled = true;
+			try {
+				run.handle.kill();
+			} catch {
+				// ignore
+			}
+			this.forget(run.id);
+		}
 		this.disposed = false;
 		this.runs.clear();
 		this.sequence = 0;
@@ -124,5 +163,29 @@ export class BackgroundRegistry {
 	}
 }
 
-/** One registry per loaded extension instance. */
-export const backgroundRuns = new BackgroundRegistry();
+const defaultRegistry = new BackgroundRegistry();
+let activeRegistry: BackgroundRegistry = defaultRegistry;
+
+/**
+ * Default registry used by direct callers and the task commands. The extension
+ * binds its per-instance registry around command calls so sessions never share
+ * background runs.
+ */
+export const backgroundRuns: BackgroundRegistry = new Proxy(defaultRegistry, {
+	get(_target, property) {
+		const current = activeRegistry;
+		const value = Reflect.get(current, property, current);
+		return typeof value === "function" ? value.bind(current) : value;
+	},
+});
+
+/** Runs a synchronous command against one session-scoped registry. */
+export function withBackgroundRegistry<T>(registry: BackgroundRegistry, run: () => T): T {
+	const previous = activeRegistry;
+	activeRegistry = registry;
+	try {
+		return run();
+	} finally {
+		activeRegistry = previous;
+	}
+}

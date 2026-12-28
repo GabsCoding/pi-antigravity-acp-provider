@@ -1,11 +1,13 @@
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { promises as fsPromises } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { formatBackgroundResult, MAX_DELIVERY_CHARS } from "../src/tasks/deliver.js";
-import { buildConversationDigest, writeTranscriptFile } from "../src/tasks/ask.js";
+import { ASK_TOOL_NAME, buildConversationDigest, registerAskTool, writeTranscriptFile } from "../src/tasks/ask.js";
 import {
 	forgetRun,
 	listRunRecords,
@@ -23,10 +25,17 @@ import {
 	tailTaskLog,
 } from "../src/tasks/paths.js";
 import { BackgroundRegistry, MAX_CONCURRENT } from "../src/tasks/registry.js";
+import {
+	createFakeContext,
+	createFakeExtensionApi,
+	type FakeProviderRegistry,
+} from "./helpers/fake-extension-api.js";
 
 const spawnMock = vi.hoisted(() => ({
 	active: false,
 	child: undefined as unknown,
+	factory: undefined as undefined | ((args: readonly unknown[]) => unknown),
+	calls: [] as unknown[][],
 }));
 
 vi.mock("node:child_process", async (importOriginal) => {
@@ -36,6 +45,12 @@ vi.mock("node:child_process", async (importOriginal) => {
 		...actual,
 		spawn: (...args: Parameters<typeof actual.spawn>) => {
 			if (spawnMock.active) {
+				spawnMock.calls.push(args);
+				if (spawnMock.factory) {
+					const child = spawnMock.factory(args);
+					spawnMock.child = child;
+					return child as unknown as ReturnType<typeof actual.spawn>;
+				}
 				const child = new MockEventEmitter() as EventEmitter & { unref: () => void };
 				child.unref = () => {};
 				spawnMock.child = child;
@@ -49,6 +64,41 @@ vi.mock("node:child_process", async (importOriginal) => {
 function handle() {
 	let killed = 0;
 	return { killed: () => killed, handle: { kill: () => (killed += 1) } };
+}
+
+function fakeSpawnedChild(pid = 43_210) {
+	const child = new EventEmitter() as EventEmitter & {
+		pid: number;
+		stdout: EventEmitter;
+		stderr: EventEmitter;
+		kill: ReturnType<typeof vi.fn>;
+	};
+	child.pid = pid;
+	child.stdout = new EventEmitter();
+	child.stderr = new EventEmitter();
+	child.kill = vi.fn(() => true);
+	return child;
+}
+
+function askFixture(options?: { registry?: BackgroundRegistry }) {
+	const pi = createFakeExtensionApi(new Map() as FakeProviderRegistry);
+	registerAskTool(pi.api, options?.registry);
+	const ctx = createFakeContext({ sessionId: "tasks", cwd: os.tmpdir() });
+	return { pi, ctx, tool: pi.tools.get(ASK_TOOL_NAME)! };
+}
+
+function textOf(result: { content?: unknown }): string {
+	const content = Array.isArray(result.content) ? result.content : [];
+	return content
+		.map((block) => (block && typeof block === "object" && (block as { type?: unknown }).type === "text" ? String((block as { text?: unknown }).text ?? "") : ""))
+		.join("");
+}
+
+function resetSpawnMock(): void {
+	spawnMock.active = false;
+	spawnMock.child = undefined;
+	spawnMock.factory = undefined;
+	spawnMock.calls = [];
 }
 
 describe("BackgroundRegistry", () => {
@@ -273,6 +323,36 @@ describe("paths", () => {
 		expect(await listArtifacts()).toEqual([]);
 	});
 
+	it("does not follow a task log swapped to a symlink after validation", async () => {
+		const tasks = path.join(root, "brain", "conv-race", ".system_generated", "tasks");
+		await mkdir(tasks, { recursive: true });
+		const logFile = path.join(tasks, "task-5.log");
+		await writeFile(logFile, "inside\n");
+		const outside = await mkdtemp(path.join(os.tmpdir(), "acp-outside-race-"));
+		const secret = path.join(outside, "secret.log");
+		await writeFile(secret, "outside-secret\n");
+		const originalRealpath = fsPromises.realpath;
+		const realLogFile = await originalRealpath(logFile);
+		let calls = 0;
+		const spy = vi.spyOn(fsPromises, "realpath").mockImplementation(async (target) => {
+			const result = await originalRealpath(target);
+			if (String(target) === logFile && result === realLogFile) {
+				calls += 1;
+				if (calls === 2) {
+					await rm(logFile, { force: true });
+					await symlink(secret, logFile);
+				}
+			}
+			return result;
+		});
+		try {
+			expect(await tailTaskLog(5)).toBeUndefined();
+		} finally {
+			spy.mockRestore();
+			await rm(outside, { recursive: true, force: true });
+		}
+	});
+
 	it("rejects symlinked task directories that escape the state root", async () => {
 		const tasksConversation = path.join(root, "brain", "conv-tasks-link");
 		await mkdir(path.join(tasksConversation, ".system_generated"), { recursive: true });
@@ -342,6 +422,263 @@ describe("writeTranscriptFile", () => {
 	});
 });
 
+describe("ask tool headless hardening", () => {
+	it("redacts credentials from stderr on failed runs", async () => {
+		spawnMock.active = true;
+		const child = fakeSpawnedChild();
+		spawnMock.factory = () => child;
+		try {
+			const { tool, ctx } = askFixture();
+			const pending = tool.execute("call", { prompt: "x" }, new AbortController().signal, () => {}, ctx as never);
+			child.stderr.emit(
+				"data",
+				Buffer.from("Authorization: Bearer super-secret-token\nhttps://user:pass@proxy.example:8080 failed\n"),
+			);
+			child.emit("close", 1);
+			const result = await pending;
+			const text = textOf(result);
+			expect(result.isError).toBe(true);
+			expect(text).not.toContain("super-secret-token");
+			expect(text).not.toContain("user:pass");
+			expect(text).toContain("<redacted>");
+		} finally {
+			resetSpawnMock();
+		}
+	});
+
+	it("bounds captured output by UTF-8 bytes without splitting multibyte characters", async () => {
+		spawnMock.active = true;
+		const child = fakeSpawnedChild();
+		spawnMock.factory = () => child;
+		try {
+			const { tool, ctx } = askFixture();
+			const pending = tool.execute("call", { prompt: "x" }, new AbortController().signal, () => {}, ctx as never);
+			child.stdout.emit("data", Buffer.from("a".repeat(999_999), "utf8"));
+			child.stdout.emit("data", Buffer.from("é", "utf8"));
+			child.stdout.emit("data", Buffer.from("tail-must-not-appear", "utf8"));
+			child.emit("close", 0);
+			const result = await pending;
+			const text = textOf(result);
+			expect(result.isError).not.toBe(true);
+			expect(text).toContain("[output truncated]");
+			expect(text).not.toContain("tail-must-not-appear");
+			expect(text).not.toContain("\uFFFD");
+			expect(Buffer.byteLength(text.replace(/\n\[output truncated\]$/, ""), "utf8")).toBeLessThanOrEqual(1_000_000);
+		} finally {
+			resetSpawnMock();
+		}
+	});
+
+	it("trims a split multibyte sequence at the exact byte cap", async () => {
+		spawnMock.active = true;
+		const child = fakeSpawnedChild();
+		spawnMock.factory = () => child;
+		try {
+			const { tool, ctx } = askFixture();
+			const pending = tool.execute("call", { prompt: "x" }, new AbortController().signal, () => {}, ctx as never);
+			child.stdout.emit("data", Buffer.concat([Buffer.alloc(999_999, 0x61), Buffer.from([0xc3])]));
+			child.stdout.emit("data", Buffer.from([0xa9]));
+			child.emit("close", 0);
+			const result = await pending;
+			const text = textOf(result);
+			expect(result.isError).not.toBe(true);
+			expect(text).not.toContain("\uFFFD");
+			expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(1_000_000);
+		} finally {
+			resetSpawnMock();
+		}
+	});
+
+	it("does not throw when a json response is not a string", async () => {
+		spawnMock.active = true;
+		const child = fakeSpawnedChild();
+		spawnMock.factory = () => child;
+		try {
+			const { tool, ctx } = askFixture();
+			const pending = tool.execute("call", { prompt: "x" }, new AbortController().signal, () => {}, ctx as never);
+			child.stdout.emit(
+				"data",
+				Buffer.from(JSON.stringify({ status: "SUCCESS", response: { nested: true }, conversation_id: "conv-1" })),
+			);
+			let closeError: unknown;
+			try {
+				child.emit("close", 0);
+			} catch (error) {
+				closeError = error;
+			}
+			expect(closeError).toBeUndefined();
+			const result = await pending;
+			expect(result.isError).not.toBe(true);
+			expect(result.details).toMatchObject({ conversationId: "conv-1" });
+		} finally {
+			resetSpawnMock();
+		}
+	});
+
+	async function runAsk(stream: "stdout" | "stderr", output: string, exitCode: number) {
+		spawnMock.active = true;
+		const child = fakeSpawnedChild();
+		spawnMock.factory = () => child;
+		try {
+			const { tool, ctx } = askFixture();
+			const pending = tool.execute("call", { prompt: "x" }, new AbortController().signal, () => {}, ctx as never);
+			child[stream].emit("data", Buffer.from(output));
+			child.emit("close", exitCode);
+			return await pending;
+		} finally {
+			resetSpawnMock();
+		}
+	}
+
+	it("fails explicitly when an oversized json result cannot be decoded", async () => {
+		const envelope = JSON.stringify({ response: "r".repeat(1_000_001), status: "error" });
+		const result = await runAsk("stdout", envelope, 0);
+		expect(result.isError).toBe(true);
+		expect(textOf(result)).toMatch(/JSON result.*truncated.*could not be decoded/);
+		expect(textOf(result)).not.toContain("rrrr");
+	});
+
+	it.each([
+		["stdout", 1],
+		["stderr", 1],
+		["stderr", 0],
+	] as const)("keeps a late message on %s with exit code %i while redacting credentials", async (stream, exitCode) => {
+		const output = `Authorization: Bearer secret-token\n${"startup ".repeat(800)}\nfatal: model unavailable`;
+		const result = await runAsk(stream, output, exitCode);
+		expect(result.isError).toBe(exitCode !== 0);
+		expect(textOf(result)).not.toContain("secret-token");
+		expect(textOf(result)).toContain("fatal: model unavailable");
+	});
+
+	it("keeps the output cap when redaction expands truncated output", async () => {
+		const text = textOf(await runAsk("stderr", "cookie: a\n".repeat(100_001), 1));
+		expect(Buffer.byteLength(text)).toBeLessThanOrEqual(1_000_000);
+		expect(text).toContain("[output truncated]");
+	});
+
+	it("registers and removes a process exit cleanup hook for each live child", async () => {
+		spawnMock.active = true;
+		const child = fakeSpawnedChild();
+		spawnMock.factory = () => child;
+		const baseline = process.listenerCount("exit");
+		try {
+			const { tool, ctx } = askFixture();
+			const pending = tool.execute("call", { prompt: "x" }, new AbortController().signal, () => {}, ctx as never);
+			expect(process.listenerCount("exit")).toBe(baseline + 1);
+			child.emit("close", 0);
+			await pending;
+			expect(process.listenerCount("exit")).toBe(baseline);
+		} finally {
+			resetSpawnMock();
+		}
+	});
+
+	it("detaches the foreground abort listener once the child closes", async () => {
+		spawnMock.active = true;
+		const child = fakeSpawnedChild();
+		spawnMock.factory = () => child;
+		const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+			throw new Error("ESRCH");
+		});
+		try {
+			const { tool, ctx } = askFixture();
+			const controller = new AbortController();
+			const pending = tool.execute("call", { prompt: "x" }, controller.signal, () => {}, ctx as never);
+			child.emit("close", 0);
+			await pending;
+			controller.abort();
+			expect(child.kill).not.toHaveBeenCalled();
+			expect(killSpy).not.toHaveBeenCalled();
+		} finally {
+			killSpy.mockRestore();
+			resetSpawnMock();
+		}
+	});
+
+	it("keeps SIGKILL group escalation when the direct child closes but descendants survive", async () => {
+		const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+		spawnMock.active = true;
+		const child = fakeSpawnedChild(54_321);
+		spawnMock.factory = () => child;
+		const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+		vi.useFakeTimers();
+		try {
+			const { tool, ctx } = askFixture();
+			const controller = new AbortController();
+			const pending = tool.execute("call", { prompt: "x" }, controller.signal, () => {}, ctx as never);
+			controller.abort();
+			expect(killSpy).toHaveBeenCalledWith(-54_321, "SIGTERM");
+			killSpy.mockClear();
+			child.emit("close", 1);
+			await pending;
+			expect(killSpy).toHaveBeenCalledWith(-54_321, 0);
+			vi.advanceTimersByTime(5_000);
+			expect(killSpy).toHaveBeenCalledWith(-54_321, "SIGKILL");
+		} finally {
+			vi.useRealTimers();
+			killSpy.mockRestore();
+			resetSpawnMock();
+			if (descriptor) Object.defineProperty(process, "platform", descriptor);
+		}
+	});
+
+	it("falls back to direct child kill when group signaling fails", async () => {
+		spawnMock.active = true;
+		const child = fakeSpawnedChild();
+		spawnMock.factory = () => child;
+		const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+			throw new Error("ESRCH");
+		});
+		vi.useFakeTimers();
+		try {
+			const { tool, ctx } = askFixture();
+			const controller = new AbortController();
+			const pending = tool.execute("call", { prompt: "x" }, controller.signal, () => {}, ctx as never);
+			controller.abort();
+			expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+			vi.advanceTimersByTime(5_000);
+			expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+			child.emit("close", 1);
+			await pending;
+		} finally {
+			vi.useRealTimers();
+			killSpy.mockRestore();
+			resetSpawnMock();
+		}
+	});
+
+	it("uses taskkill on Windows and falls back to direct kill", async () => {
+		const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		spawnMock.active = true;
+		const agyChild = fakeSpawnedChild(111);
+		const taskkillChild = fakeSpawnedChild(222);
+		spawnMock.factory = (args) => (args[0] === "taskkill" ? taskkillChild : agyChild);
+		const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+			throw new Error("unsupported");
+		});
+		try {
+			const { tool, ctx } = askFixture();
+			const controller = new AbortController();
+			const pending = tool.execute("call", { prompt: "x" }, controller.signal, () => {}, ctx as never);
+			controller.abort();
+			const taskkill = spawnMock.calls.find(([command]) => command === "taskkill");
+			expect(taskkill).toBeDefined();
+			expect(taskkill?.[1]).toEqual(["/PID", "111", "/T", "/F"]);
+			expect(taskkill?.[2]).toMatchObject({ windowsHide: true });
+			expect(killSpy).not.toHaveBeenCalled();
+			taskkillChild.emit("error", Object.assign(new Error("spawn taskkill ENOENT"), { code: "ENOENT" }));
+			expect(agyChild.kill).toHaveBeenCalledWith("SIGKILL");
+			agyChild.emit("close", 1);
+			await pending;
+		} finally {
+			killSpy.mockRestore();
+			resetSpawnMock();
+			if (descriptor) Object.defineProperty(process, "platform", descriptor);
+		}
+	});
+});
 
 describe("background run ledger", () => {
 	let ledger: string;
@@ -381,10 +718,55 @@ describe("background run ledger", () => {
 		expect(record?.model).toBe("gemini-4-neon");
 	});
 
+	it("skips live foreign pid owners and marks dead ones interrupted", async () => {
+		const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
+		recordRunStart({ id: "bg_live_pid", prompt: "live foreign" }, ledger);
+		recordRunStart({ id: "bg_dead_pid", prompt: "dead foreign" }, ledger);
+		expect(listRunRecords(ledger).find((record) => record.id === "bg_live_pid")?.pid).toBe(process.pid);
+		const parsed = JSON.parse(await readFile(ledger, "utf8")) as { runs: Array<Record<string, unknown>> };
+		for (const run of parsed.runs) {
+			if (run.id === "bg_live_pid") run.pid = process.ppid;
+			if (run.id === "bg_dead_pid") run.pid = deadPid;
+		}
+		await writeFile(ledger, JSON.stringify(parsed));
+
+		const interrupted = markInterruptedRuns(ledger);
+		expect(interrupted.map((record) => record.id)).toEqual(["bg_dead_pid"]);
+		const after = listRunRecords(ledger);
+		expect(after.find((record) => record.id === "bg_live_pid")?.status).toBe("running");
+		expect(after.find((record) => record.id === "bg_dead_pid")?.status).toBe("interrupted");
+	});
+
 	it("tolerates a malformed ledger", async () => {
 		await writeFile(ledger, "not json");
 		expect(listRunRecords(ledger)).toEqual([]);
 		recordRunStart({ id: "bg_ok", prompt: "p" }, ledger);
 		expect(listRunRecords(ledger).map((record) => record.id)).toEqual(["bg_ok"]);
+	});
+
+	it("forgets explicitly stopped runs through the registry", async () => {
+		const agentDir = await mkdtemp(path.join(os.tmpdir(), "acp-agent-"));
+		const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		try {
+			const registry = new BackgroundRegistry();
+			const first = registry.begin({ prompt: "stop me", handle: handle().handle });
+			const second = registry.begin({ prompt: "dispose me", handle: handle().handle });
+			expect(first.ok && second.ok).toBe(true);
+			if (!first.ok || !second.ok) return;
+			recordRunStart({ id: first.run.id, prompt: "stop me" });
+			recordRunStart({ id: second.run.id, prompt: "dispose me" });
+			expect(listRunRecords().map((record) => record.id).sort()).toEqual(
+				[first.run.id, second.run.id].sort(),
+			);
+			expect(registry.stop(first.run.id)).toBe(true);
+			expect(listRunRecords().map((record) => record.id)).toEqual([second.run.id]);
+			expect(registry.disposeAll()).toBe(1);
+			expect(listRunRecords()).toEqual([]);
+		} finally {
+			if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+			await rm(agentDir, { recursive: true, force: true });
+		}
 	});
 });
