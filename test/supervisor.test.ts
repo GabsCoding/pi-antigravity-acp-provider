@@ -438,6 +438,119 @@ describe("applyDefaultTlsEnvironment", () => {
 	});
 });
 
+describe("win32 process-tree cleanup", () => {
+	const idleAgent = "process.stdin.resume(); setInterval(() => {}, 1000);";
+	const exitOnEofAgent = 'process.stdin.resume(); process.stdin.on("end", () => process.exit(0));';
+
+	it.each([
+		{ name: "taskkill reports failure", taskkill: "return { status: 1 };" },
+		{ name: "taskkill cannot be spawned", taskkill: 'return { status: null, error: new Error("ENOENT") };' },
+		{ name: "spawnSync throws", taskkill: 'throw new Error("spawnSync failed");' },
+	])("force-kills synchronously on exit and falls back to agent.kill when $name", async ({ taskkill }) => {
+		const result = await runAsWin32(idleAgent, { taskkill, preload: "setTimeout(() => process.exit(7), 200);" });
+		expect(result.exitCode).toBe(7);
+		expect(result.calls).toEqual([forcedTaskkill(result.agentPid)]);
+		await waitUntilGone([result.agentPid], 2_000);
+		expect(isAlive(result.agentPid)).toBe(false);
+	});
+
+	it("force-kills the tree when the agent exits promptly during shutdown", async () => {
+		const result = await runAsWin32(exitOnEofAgent, { closeStdin: true });
+		expect(result.exitCode).toBe(0);
+		expect(result.calls).toEqual([
+			{ kind: "async", args: ["/PID", String(result.agentPid), "/T"], options: { stdio: "ignore", windowsHide: true } },
+			forcedTaskkill(result.agentPid),
+		]);
+	});
+
+	it("force-kills the tree only once when the hard-kill timer exits the supervisor", async () => {
+		const result = await runAsWin32(idleAgent, { closeStdin: true, taskkill: "return { status: 1 };" });
+		expect(result.exitCode).toBe(0);
+		expect(result.calls.filter(({ kind }) => kind === "sync")).toEqual([forcedTaskkill(result.agentPid)]);
+		await waitUntilGone([result.agentPid], 2_000);
+		expect(isAlive(result.agentPid)).toBe(false);
+	});
+
+	it("does not run taskkill when the agent exits without a shutdown", async () => {
+		const result = await runAsWin32("process.exit(3);");
+		expect(result.exitCode).toBe(3);
+		expect(result.calls).toEqual([]);
+	});
+
+	function forcedTaskkill(pid: number) {
+		return {
+			kind: "sync",
+			args: ["/PID", String(pid), "/T", "/F"],
+			options: { windowsHide: true, timeout: 1_000, stdio: "ignore" },
+		};
+	}
+
+	// Runs the real supervisor CLI on any host. The preload reports win32 and
+	// records taskkill calls instead of running them; the agent is a real child.
+	async function runAsWin32(
+		agentScript: string,
+		{ taskkill = "return { status: 0 };", preload = "", closeStdin = false } = {},
+	) {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-acp-win32-"));
+		const logFile = path.join(directory, "events.jsonl");
+		const preloadScript = `
+			import childProcess from "node:child_process";
+			import fs from "node:fs";
+			import { syncBuiltinESMExports } from "node:module";
+			const log = (event) => fs.appendFileSync(process.env.EVENT_LOG, JSON.stringify(event) + "\\n");
+			const realSpawn = childProcess.spawn;
+			childProcess.spawn = (command, args, options) => {
+				if (command === "taskkill") return log({ kind: "async", args, options });
+				const child = realSpawn(command, args, options);
+				log({ kind: "agent", pid: child.pid });
+				return child;
+			};
+			childProcess.spawnSync = (command, args, options) => {
+				log({ kind: "sync", args, options });
+				${taskkill}
+			};
+			syncBuiltinESMExports();
+			Object.defineProperty(process, "platform", { value: "win32" });
+			${preload}
+		`;
+		try {
+			const supervisor = spawn(
+				process.execPath,
+				[
+					"--import",
+					`data:text/javascript,${encodeURIComponent(preloadScript)}`,
+					resolveSupervisorEntry(),
+					"--command",
+					process.execPath,
+					"-e",
+					agentScript,
+				],
+				{ stdio: ["pipe", "ignore", "inherit"], env: { ...process.env, EVENT_LOG: logFile } },
+			);
+			if (!supervisor.pid) throw new Error("supervisor did not start");
+			cleanupPids.add(supervisor.pid);
+			const exited = new Promise<number | null>((resolve) => supervisor.once("exit", resolve));
+			if (closeStdin) supervisor.stdin.end();
+			const exitCode = await Promise.race([
+				exited,
+				delay(4_000).then(() => {
+					throw new Error("win32 supervisor did not exit");
+				}),
+			]);
+			cleanupPids.delete(supervisor.pid);
+			const [agent, ...calls] = (await fs.readFile(logFile, "utf8"))
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line));
+			const agentPid = agent.pid as number;
+			if (isAlive(agentPid)) cleanupPids.add(agentPid);
+			return { exitCode, agentPid, calls };
+		} finally {
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	}
+});
+
 describe.skipIf(process.platform === "win32")("parent-death supervisor", () => {
 	it("escalates from TERM to KILL for a stuck direct child", async () => {
 		const child = new AntigravityProcess({

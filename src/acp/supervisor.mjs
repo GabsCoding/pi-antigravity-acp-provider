@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 // SSL_CERT_FILE is resolved by AntigravityProcess.applyDefaultTlsEnvironment
 // before this supervisor is spawned; the supervisor passes its environment
@@ -29,6 +29,7 @@ const agent = spawn(agentCommand, agentArgs, {
 
 let shuttingDown = false;
 let hardKillTimer;
+let windowsTreeKilled = false;
 
 const onPipeError = () => shutdown("pipe error", 1);
 process.stdout.on("error", onPipeError);
@@ -81,6 +82,8 @@ agent.once("exit", (code, signal) => {
 		return;
 	}
 	if (hardKillTimer) clearTimeout(hardKillTimer);
+	// Windows has no process group to probe, so sweep best-effort for descendants.
+	if (shuttingDown && process.platform === "win32") signalAgent("SIGKILL");
 	// End forwarded stdout so the parent SDK closes immediately, then exit even
 	// though the original parent may still hold its pipe descriptors open.
 	process.stdout.end(() => process.exit(exitCode));
@@ -119,9 +122,8 @@ function agentGroupAlive() {
 function signalAgent(signal) {
 	try {
 		if (process.platform === "win32" && agent.pid) {
-			const args = ["/PID", String(agent.pid), "/T"];
-			if (signal === "SIGKILL") args.push("/F");
-			spawn("taskkill", args, { stdio: "ignore", windowsHide: true });
+			if (signal === "SIGKILL") killWindowsTreeSync();
+			else spawn("taskkill", ["/PID", String(agent.pid), "/T"], { stdio: "ignore", windowsHide: true });
 			return;
 		}
 		if (agent.pid) process.kill(-agent.pid, signal);
@@ -129,4 +131,24 @@ function signalAgent(signal) {
 	} catch {
 		// ESRCH means the process tree is already gone.
 	}
+}
+
+// Synchronous because an async child started during process "exit" may never run.
+// Runs once: the hard-kill timer and the "exit" handler can both reach it, and two
+// blocking timeouts would outlast KILL_GRACE_MS in process.ts.
+function killWindowsTreeSync() {
+	if (windowsTreeKilled) return;
+	windowsTreeKilled = true;
+	try {
+		const result = spawnSync("taskkill", ["/PID", String(agent.pid), "/T", "/F"], {
+			windowsHide: true,
+			timeout: 1_000,
+			stdio: "ignore",
+		});
+		// spawnSync reports a missing binary or timeout in its result, not by throwing.
+		if (result.status === 0) return;
+	} catch {
+		// Fall back to the direct agent below.
+	}
+	agent.kill("SIGKILL");
 }
