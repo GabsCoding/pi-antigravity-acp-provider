@@ -15,6 +15,12 @@ import {
 	resolveSupervisorEntry,
 } from "../src/acp/process.js";
 
+// Real spawn, wrapped so tests can observe the exact command.
+vi.mock("node:child_process", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:child_process")>();
+	return { ...actual, spawn: vi.fn(actual.spawn) };
+});
+
 const parentFixture = fileURLToPath(new URL("./fixtures/watchdog-parent.mjs", import.meta.url));
 const agentFixture = fileURLToPath(new URL("./fixtures/long-agent.mjs", import.meta.url));
 const ignoreTermFixture = fileURLToPath(new URL("./fixtures/ignore-term.mjs", import.meta.url));
@@ -458,10 +464,67 @@ describe("win32 process-tree cleanup", () => {
 		const result = await runAsWin32(exitOnEofAgent, { closeStdin: true });
 		expect(result.exitCode).toBe(0);
 		expect(result.calls).toEqual([
-			{ kind: "async", args: ["/PID", String(result.agentPid), "/T"], options: { stdio: "ignore", windowsHide: true } },
+			gracefulTaskkill(result.agentPid),
 			forcedTaskkill(result.agentPid),
 		]);
 	});
+
+	// Changing the Windows directory of a real Windows host breaks its child processes.
+	it.skipIf(process.platform === "win32").each([
+		{ name: "SystemRoot", env: { SystemRoot: "D:\\Root", WINDIR: "E:\\Windir" }, root: "D:\\Root" },
+		{ name: "WINDIR", env: { SystemRoot: "", WINDIR: "E:\\Windir" }, root: "E:\\Windir" },
+		{ name: "the C:\\Windows default", env: { SystemRoot: "", WINDIR: "" }, root: "C:\\Windows" },
+	])("resolves both taskkill calls from $name", async ({ env, root }) => {
+		const result = await runAsWin32(exitOnEofAgent, { closeStdin: true, env });
+		const command = `${root}\\System32\\taskkill.exe`;
+		expect(result.calls).toEqual([
+			{ ...gracefulTaskkill(result.agentPid), command },
+			{ ...forcedTaskkill(result.agentPid), command },
+		]);
+	});
+
+	it("kills the agent directly when taskkill fails to spawn asynchronously on SIGTERM", async () => {
+		// The forced taskkill only pretends to succeed, so nothing but the
+		// fallback can end the idle agent.
+		const result = await runAsWin32(idleAgent, {
+			asyncTaskkillFails: true,
+			preload: `
+				process.on("uncaughtExceptionMonitor", (error) => log({ kind: "uncaught", message: error.message }));
+				setTimeout(() => process.emit("SIGTERM"), 200);
+			`,
+		});
+		expect(result.calls).toEqual([gracefulTaskkill(result.agentPid), forcedTaskkill(result.agentPid)]);
+		await waitUntilGone([result.agentPid], 2_000);
+		expect(isAlive(result.agentPid)).toBe(false);
+	});
+
+	it.each([
+		{ name: "SystemRoot", systemRoot: "Z:\\missing-root", root: "Z:\\missing-root" },
+		{ name: "WINDIR", systemRoot: "", root: "Z:\\missing-windir" },
+	])("AntigravityProcess kills the child directly when taskkill under $name cannot be spawned", async ({ systemRoot, root }) => {
+		const platform = process.platform;
+		const uncaught: string[] = [];
+		const onUncaught = (error: Error) => uncaught.push(error.message);
+		process.on("uncaughtException", onUncaught);
+		const child = new AntigravityProcess({ cwd: process.cwd(), command: process.execPath, args: ["-e", idleAgent] });
+		cleanupPids.add(child.pid!);
+		vi.stubEnv("SystemRoot", systemRoot);
+		vi.stubEnv("WINDIR", "Z:\\missing-windir");
+		vi.mocked(spawn).mockClear();
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			await child.close();
+		} finally {
+			Object.defineProperty(process, "platform", { value: platform, configurable: true });
+			process.off("uncaughtException", onUncaught);
+		}
+		expect(uncaught).toEqual([]);
+		// One call: the direct SIGTERM fallback ended the child before any SIGKILL escalation.
+		expect(vi.mocked(spawn).mock.calls).toEqual([
+			[`${root}\\System32\\taskkill.exe`, ["/PID", String(child.pid), "/T"], { stdio: "ignore", windowsHide: true }],
+		]);
+		expect(child.alive).toBe(false);
+	}, 10_000);
 
 	it("force-kills the tree only once when the hard-kill timer exits the supervisor", async () => {
 		const result = await runAsWin32(idleAgent, { closeStdin: true, taskkill: "return { status: 1 };" });
@@ -477,9 +540,21 @@ describe("win32 process-tree cleanup", () => {
 		expect(result.calls).toEqual([]);
 	});
 
+	const taskkillPath = path.win32.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", "taskkill.exe");
+
+	function gracefulTaskkill(pid: number) {
+		return {
+			kind: "async",
+			command: taskkillPath,
+			args: ["/PID", String(pid), "/T"],
+			options: { stdio: "ignore", windowsHide: true },
+		};
+	}
+
 	function forcedTaskkill(pid: number) {
 		return {
 			kind: "sync",
+			command: taskkillPath,
 			args: ["/PID", String(pid), "/T", "/F"],
 			options: { windowsHide: true, timeout: 1_000, stdio: "ignore" },
 		};
@@ -489,24 +564,36 @@ describe("win32 process-tree cleanup", () => {
 	// records taskkill calls instead of running them; the agent is a real child.
 	async function runAsWin32(
 		agentScript: string,
-		{ taskkill = "return { status: 0 };", preload = "", closeStdin = false } = {},
+		{
+			taskkill = "return { status: 0 };",
+			asyncTaskkillFails = false,
+			preload = "",
+			closeStdin = false,
+			env = {} as NodeJS.ProcessEnv,
+		} = {},
 	) {
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-acp-win32-"));
 		const logFile = path.join(directory, "events.jsonl");
 		const preloadScript = `
 			import childProcess from "node:child_process";
+			import { EventEmitter } from "node:events";
 			import fs from "node:fs";
 			import { syncBuiltinESMExports } from "node:module";
 			const log = (event) => fs.appendFileSync(process.env.EVENT_LOG, JSON.stringify(event) + "\\n");
 			const realSpawn = childProcess.spawn;
 			childProcess.spawn = (command, args, options) => {
-				if (command === "taskkill") return log({ kind: "async", args, options });
+				if (/taskkill(\\.exe)?$/.test(command)) {
+					log({ kind: "async", command, args, options });
+					const killer = Object.assign(new EventEmitter(), { unref() {} });
+					if (${asyncTaskkillFails}) process.nextTick(() => killer.emit("error", new Error("spawn taskkill ENOENT")));
+					return killer;
+				}
 				const child = realSpawn(command, args, options);
 				log({ kind: "agent", pid: child.pid });
 				return child;
 			};
 			childProcess.spawnSync = (command, args, options) => {
-				log({ kind: "sync", args, options });
+				log({ kind: "sync", command, args, options });
 				${taskkill}
 			};
 			syncBuiltinESMExports();
@@ -525,7 +612,7 @@ describe("win32 process-tree cleanup", () => {
 					"-e",
 					agentScript,
 				],
-				{ stdio: ["pipe", "ignore", "inherit"], env: { ...process.env, EVENT_LOG: logFile } },
+				{ stdio: ["pipe", "ignore", "inherit"], env: { ...process.env, ...env, EVENT_LOG: logFile } },
 			);
 			if (!supervisor.pid) throw new Error("supervisor did not start");
 			cleanupPids.add(supervisor.pid);

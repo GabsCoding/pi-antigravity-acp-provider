@@ -123,7 +123,9 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 		throw new Error(`Invalid contextWindow in ${file}: expected an integer from ${MAX_OUTPUT_TOKENS + 1} to ${MAX_CONTEXT_WINDOW}.`);
 	}
 	return {
-		permissions: isPermissionMode(parsed.permissions) ? parsed.permissions : "yolo",
+		// Only a missing key means "yolo"; an invalid explicit value must not escalate.
+		permissions: parsed.permissions === undefined ? "yolo"
+			: isPermissionMode(parsed.permissions) ? parsed.permissions : "default",
 		runtimeUpdates: isRuntimeUpdateMode(parsed.runtimeUpdates) ? parsed.runtimeUpdates : "automatic",
 		toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
 		...(contextWindow === undefined ? {} : { contextWindow }),

@@ -131,6 +131,22 @@ describe("permission configuration", () => {
 		expect(loadConfig(file)).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "off", ...defaultToolSettings });
 	});
 
+	it.each(["auto-edit", "", 123])("fails closed to default for the invalid explicit value %j", (permissions) => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-invalid-permissions-"));
+		directories.push(directory);
+		const file = path.join(directory, "config.json");
+		fs.writeFileSync(file, JSON.stringify({ permissions }));
+		expect(loadConfig(file).permissions).toBe("default");
+	});
+
+	it("keeps yolo when an existing config omits permissions", () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-omitted-permissions-"));
+		directories.push(directory);
+		const file = path.join(directory, "config.json");
+		fs.writeFileSync(file, JSON.stringify({ toolActivity: "off" }));
+		expect(loadConfig(file).permissions).toBe("yolo");
+	});
+
 	it("requires an explicit native workflow opt-in and preserves it when saving other settings", () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-workflows-"));
 		directories.push(directory);

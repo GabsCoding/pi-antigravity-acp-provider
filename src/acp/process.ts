@@ -238,7 +238,17 @@ export class AntigravityProcess {
 			if (process.platform === "win32" && this.child.pid) {
 				const args = ["/PID", String(this.child.pid), "/T"];
 				if (signal === "SIGKILL") args.push("/F");
-				spawn("taskkill", args, { stdio: "ignore", windowsHide: true });
+				// Absolute, because Windows resolves a bare name from the current directory first.
+				const taskkillPath = path.win32.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", "taskkill.exe");
+				spawn(taskkillPath, args, { stdio: "ignore", windowsHide: true })
+					.once("error", () => {
+						try {
+							this.child.kill(signal);
+						} catch {
+							// The child is already gone.
+						}
+					})
+					.unref();
 				return;
 			}
 			if (this.child.pid) process.kill(-this.child.pid, signal);

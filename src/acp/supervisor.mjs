@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn, spawnSync } from "node:child_process";
+import path from "node:path";
 
 // SSL_CERT_FILE is resolved by AntigravityProcess.applyDefaultTlsEnvironment
 // before this supervisor is spawned; the supervisor passes its environment
@@ -16,6 +17,10 @@ if (!entryOrCommand) {
 }
 const agentCommand = genericCommand ? entryOrCommand : process.execPath;
 const agentArgs = genericCommand ? forwardedArgs : [entryOrCommand, ...forwardedArgs];
+
+// Absolute, because Windows resolves a bare name from the current directory
+// first, and the supervisor runs in the untrusted workspace.
+const taskkillPath = path.win32.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", "taskkill.exe");
 
 const parentPid = process.ppid;
 const agent = spawn(agentCommand, agentArgs, {
@@ -123,7 +128,17 @@ function signalAgent(signal) {
 	try {
 		if (process.platform === "win32" && agent.pid) {
 			if (signal === "SIGKILL") killWindowsTreeSync();
-			else spawn("taskkill", ["/PID", String(agent.pid), "/T"], { stdio: "ignore", windowsHide: true });
+			else {
+				spawn(taskkillPath, ["/PID", String(agent.pid), "/T"], { stdio: "ignore", windowsHide: true })
+					.once("error", () => {
+						try {
+							agent.kill("SIGTERM");
+						} catch {
+							// The agent is already gone.
+						}
+					})
+					.unref();
+			}
 			return;
 		}
 		if (agent.pid) process.kill(-agent.pid, signal);
@@ -140,7 +155,7 @@ function killWindowsTreeSync() {
 	if (windowsTreeKilled) return;
 	windowsTreeKilled = true;
 	try {
-		const result = spawnSync("taskkill", ["/PID", String(agent.pid), "/T", "/F"], {
+		const result = spawnSync(taskkillPath, ["/PID", String(agent.pid), "/T", "/F"], {
 			windowsHide: true,
 			timeout: 1_000,
 			stdio: "ignore",
