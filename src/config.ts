@@ -167,22 +167,30 @@ export function saveOrchestratorMode(mode: OrchestratorMode, file = resolveConfi
 	writeConfig({ ...loadConfig(file), orchestratorMode: mode }, file);
 }
 
+export type RuntimeSelection =
+	| { kind: "native"; cliPath: string }
+	| { kind: "standalone" }
+	| { kind: "none" };
+
 /**
- * Path of the official `agy` CLI to run, or undefined for the standalone runtime. An explicit
- * `AGY_ACP_CLI` or `nativeCliPath` is returned unchecked so an invalid one fails instead of silently
- * selecting another runtime; an empty `AGY_ACP_CLI` forces the standalone runtime.
+ * Which runtime to use. An explicit `AGY_ACP_CLI` or `nativeCliPath` is returned unchecked so an
+ * invalid one fails instead of silently selecting another runtime. The standalone runtime is used only
+ * by explicit choice: an empty `AGY_ACP_CLI` or a non-empty `AGY_ACP_BIN`. An installed one is no choice.
  */
-export function resolveNativeCliPath(
+export function resolveRuntimeSelection(
 	file = resolveConfigPath(),
 	env: NodeJS.ProcessEnv = process.env,
 	platform: NodeJS.Platform = process.platform,
-): string | undefined {
-	if (env.AGY_ACP_CLI !== undefined) return env.AGY_ACP_CLI;
+): RuntimeSelection {
+	if (env.AGY_ACP_CLI !== undefined) {
+		return env.AGY_ACP_CLI === "" ? { kind: "standalone" } : { kind: "native", cliPath: env.AGY_ACP_CLI };
+	}
 	const configured = loadConfig(file).nativeCliPath;
-	if (configured !== undefined) return configured;
+	if (configured !== undefined) return { kind: "native", cliPath: configured };
 	// An explicit standalone binary must not be shadowed by an `agy` that happens to be on PATH.
-	if (env.AGY_ACP_BIN?.trim()) return undefined;
-	return findAgyOnPath(env.PATH, platform);
+	if (env.AGY_ACP_BIN?.trim()) return { kind: "standalone" };
+	const discovered = findAgyOnPath(env.PATH, platform);
+	return discovered === undefined ? { kind: "none" } : { kind: "native", cliPath: discovered };
 }
 
 function findAgyOnPath(searchPath: string | undefined, platform: NodeJS.Platform): string | undefined {

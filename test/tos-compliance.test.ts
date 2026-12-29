@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { resolveNativeAgy } from "../src/acp/native-cli.js";
-import { loadConfig, resolveNativeCliPath } from "../src/config.js";
+import { loadConfig, resolveRuntimeSelection } from "../src/config.js";
 import { PACKAGE_VERSION } from "../src/constants.js";
 import { AntigravityRuntime } from "../src/runtime.js";
 
@@ -217,8 +217,7 @@ describe("ToS compliance: safe defaults", () => {
 
 		const missingConfig = path.join(root, "missing", "config.json");
 		expect(loadConfig(missingConfig).nativeCliPath).toBeUndefined();
-		const resolved = resolveNativeCliPath(missingConfig);
-		expect(resolved).toBe(agy);
-		expect(resolveNativeAgy(resolved!, loadConfig(missingConfig).permissions)).toEqual({ command: agy, args: ["acp"] });
+		expect(resolveRuntimeSelection(missingConfig)).toEqual({ kind: "native", cliPath: agy });
+		expect(resolveNativeAgy(agy, loadConfig(missingConfig).permissions)).toEqual({ command: agy, args: ["acp"] });
 	});
 });

@@ -3,6 +3,7 @@ import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { NATIVE_AUTH_GUIDANCE, NATIVE_PROVIDER_ID } from "./acp/native-cli.js";
 import { ensureAntigravityAcpReady, inspectRuntimeSetup } from "./acp/setup.js";
+import { NO_RUNTIME_SELECTED } from "./acp/setup-errors.js";
 import { PERMISSION_MODE_CHOICES, permissionModeLabel, savePermissionMode, type PermissionMode } from "./config.js";
 import { PROVIDER_ID } from "./models.js";
 import type { AntigravityRuntime } from "./runtime.js";
@@ -11,6 +12,10 @@ export async function runSetupWizard(
 	{ ui, modelRegistry }: ExtensionCommandContext,
 	runtime: AntigravityRuntime,
 ): Promise<void> {
+	if (runtime.runtimeKind === "none") {
+		ui.notify(NO_RUNTIME_SELECTED, "error");
+		return;
+	}
 	if (runtime.usesNativeCli) {
 		try {
 			ui.notify("Checking native agy ACP and discovering models…", "info");

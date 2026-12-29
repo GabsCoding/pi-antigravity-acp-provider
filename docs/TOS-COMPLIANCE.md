@@ -22,19 +22,19 @@ Section 6 permits "running the unmodified Antigravity harness through its suppor
 
 ### Selection order
 
-`resolveNativeCliPath` in `src/config.ts` uses the first match:
+`resolveRuntimeSelection` in `src/config.ts` uses the first match:
 
 1. **`AGY_ACP_CLI`**: when defined, it always wins. An empty value (`AGY_ACP_CLI=""`) explicitly selects the standalone runtime.
 2. **`nativeCliPath`** in `config.json`.
-3. **`AGY_ACP_BIN`**: a non-empty value selects the standalone runtime, so an `agy` on `PATH` does not shadow it.
+3. **`AGY_ACP_BIN`**: a non-empty value explicitly selects the standalone runtime, so an `agy` on `PATH` does not shadow it.
 4. **`agy` on `PATH`**: the first executable found in an absolute `PATH` directory (`agy.exe` or `agy.com` on Windows). Empty and relative entries are ignored.
-5. **Standalone runtime**: the fallback when nothing above matches.
+5. **No runtime**: when nothing above matches, none is selected. The provider does not start, sign in to, check for updates to, or download the standalone runtime, even if one is already installed. Actions that need a runtime fail with instructions.
 
 A blank or whitespace-only `nativeCliPath` in `config.json` is treated as absent, so selection continues with the next step. Any non-empty invalid `AGY_ACP_CLI` or `nativeCliPath` fails instead of falling back to another runtime or account.
 
 ### Status of the standalone runtime
 
-Google's [ACP documentation](https://antigravity.google/docs/ide/extensions/acp/) presents `agy acp` as the ACP server. The provider therefore prefers `agy acp` when it is installed and keeps the standalone runtime (`agy_acp_server`) as a fallback.
+Google's [ACP documentation](https://antigravity.google/docs/ide/extensions/acp/) presents `agy acp` as the ACP server. The provider therefore prefers `agy acp` when it is installed and uses the standalone runtime (`agy_acp_server`) only when you choose it with `AGY_ACP_CLI=""` or `AGY_ACP_BIN`.
 
 The managed standalone runtime is an unmodified Google archive:
 
@@ -52,7 +52,7 @@ These checks cover managed installs only. A binary supplied through `AGY_ACP_BIN
 
 Authentication is fully delegated to the `agy` CLI. The provider does not inspect it, and `/antigravity-acp doctor` reports `Authentication: managed by agy (not checked)`.
 
-### Standalone fallback
+### Standalone runtime
 
 The official ACP server performs the Google login and owns the resulting credentials.
 
@@ -112,7 +112,7 @@ These points depend on how Google interprets Clause 6:
 1. **Pi context framing.** Pi's instructions are sent as prompt context under `# Pi session instructions`. Extensive host instructions could be read as an external harness directing the agent.
 2. **`full-delegation` isolation.** This mode uses supported mechanisms (`settings.json` and MCP), but it limits the coordinator's native writes and commands while Pi directs more of the orchestration, which makes it a gray area. Prefer `organic` with `permissions: "default"` unless you need the isolation; `auto` can select this mode.
 3. **Heavy unattended automation.** Many or long runs without a person present are a gray area in any mode, and the `ask_antigravity` cap does not bound provider sessions. Keep a person present.
-4. **Standalone fallback.** Google's documentation and the registry now center on `agy acp`. Install the official CLI to use the primary path.
+4. **Standalone runtime.** It runs only by explicit choice, but Google's documentation and the registry now center on `agy acp`. Install the official CLI to use the primary path.
 5. **Saved `yolo` settings.** Earlier versions defaulted to `"yolo"`, and saving any provider setting could write that value to `config.json`. Upgrading keeps the saved value, even if you never chose it. Each interactive session start warns while the value is `"yolo"`; reset it with `/antigravity-acp permissions default`. Automatic migration from another Pi profile (`~/.pi/agent`) or the legacy `gemini-acp-provider` directory never inherits `"yolo"`: it is downgraded to `"default"`, so `"yolo"` always requires explicit opt-in on the target profile.
 
 User configuration can also change this posture. Google can revise its terms at any time, so review them when you update `agy` or change modes.

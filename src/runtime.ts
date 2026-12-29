@@ -50,6 +50,7 @@ export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } fro
 import { mapSessionUpdate } from "./acp/events.js";
 import { credentialIdentity, hasSavedGoogleLogin, isGoogleLoginMarker } from "./auth.js";
 import { ensureAntigravityAcpReady } from "./acp/setup.js";
+import { NO_RUNTIME_SELECTED } from "./acp/setup-errors.js";
 import { HeadlessOAuthRelay, shouldUseHeadlessOAuth } from "./acp/headless-oauth.js";
 import {
 	PiMcpBridge,
@@ -61,10 +62,11 @@ import {
 import {
 	nativeProfile,
 	resolveConfigPath,
-	resolveNativeCliPath,
+	resolveRuntimeSelection,
 	resolveUtilityCwd,
 	type NativeProfile,
 	type PermissionMode,
+	type RuntimeSelection,
 	type ToolActivityMode,
 } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
@@ -195,8 +197,8 @@ export interface RuntimeSnapshot {
 export type AntigravityConnectionFactory = (options: AntigravityConnectionOptions) => AntigravityAcpConnection;
 
 export class AntigravityRuntime {
-	// An empty AGY_ACP_CLI explicitly selects the standalone runtime.
-	private readonly nativeCliPath = resolveNativeCliPath() || undefined;
+	private readonly selection = resolveRuntimeSelection();
+	private readonly nativeCliPath = this.selection.kind === "native" ? this.selection.cliPath : undefined;
 	private readonly humans = new Map<string, { timestamp: number; contentHash: string }[]>();
 	private readonly bindings = new Map<string, Promise<Binding>>();
 	private readonly questions = new Map<string, QuestionForm>();
@@ -264,6 +266,15 @@ export class AntigravityRuntime {
 
 	get usesNativeCli(): boolean {
 		return this.nativeCliPath !== undefined;
+	}
+
+	get runtimeKind(): RuntimeSelection["kind"] {
+		return this.selection.kind;
+	}
+
+	/** Call before anything that can install or start a runtime. */
+	assertRuntimeSelected(): void {
+		if (this.runtimeKind === "none") throw new AntigravityAcpError("spawn", NO_RUNTIME_SELECTED);
 	}
 
 	private resolveProfile(context?: Context): NativeProfile {
@@ -362,6 +373,7 @@ export class AntigravityRuntime {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
 		if (signal?.aborted) throw abortError();
+		this.assertRuntimeSelected();
 		if (this.ensureAgent && !this.usesNativeCli) await ensureAntigravityAcpReady();
 		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
@@ -417,6 +429,7 @@ export class AntigravityRuntime {
 	private async fetchQuota(apiKey: string | undefined): Promise<AntigravityQuotaSnapshot> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
+		this.assertRuntimeSelected();
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		this.assertEpoch(epoch);
 		let sessionId: string | undefined;
@@ -457,6 +470,8 @@ export class AntigravityRuntime {
 		if (this.usesNativeCli) throw new AntigravityAcpError("auth", NATIVE_AUTH_GUIDANCE);
 		this.assertActive();
 		signal?.throwIfAborted();
+		// Before the OAuth relay, which writes temporary scripts and rejects Windows.
+		this.assertRuntimeSelected();
 		const epoch = this.bindingEpoch;
 		const env = { ...process.env };
 		delete env.GEMINI_API_KEY;
@@ -532,6 +547,7 @@ export class AntigravityRuntime {
 		if (this.usesNativeCli) throw new AntigravityAcpError("auth", NATIVE_AUTH_GUIDANCE);
 		this.assertActive();
 		const epoch = this.bindingEpoch;
+		this.assertRuntimeSelected();
 		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
 		this.assertEpoch(epoch);
 		const cwd = resolveUtilityCwd();
@@ -554,6 +570,8 @@ export class AntigravityRuntime {
 
 	logout(): Promise<void> {
 		if (this.usesNativeCli) return Promise.reject(new AntigravityAcpError("auth", NATIVE_AUTH_GUIDANCE));
+		// Without a selected runtime the saved standalone login must survive for a later explicit choice.
+		if (this.runtimeKind === "none") return Promise.reject(new AntigravityAcpError("spawn", NO_RUNTIME_SELECTED));
 		return this.logoutInFlight ??= this.resetAuthentication().finally(() => {
 			this.logoutInFlight = undefined;
 		});
@@ -766,6 +784,7 @@ export class AntigravityRuntime {
 		this.retainBusyKey(key);
 		let busyReleased = false;
 		try {
+			this.assertRuntimeSelected();
 			if (this.ensureAgent && !this.usesNativeCli) await ensureAntigravityAcpReady();
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);

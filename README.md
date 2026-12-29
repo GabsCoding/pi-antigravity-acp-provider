@@ -138,7 +138,7 @@ Native RDD/4R review tools (`gentle_review`, `gentle_review_capture`, `gentle_re
    AGY_ACP_CLI="$(command -v agy)" pi
    ```
 
-   `nativeCliPath` and `AGY_ACP_CLI` must be the absolute path to an executable `agy` CLI; an invalid path fails instead of falling back to another runtime or account. Set `AGY_ACP_CLI=""` to use the standalone runtime instead. See [Runtime selection](#runtime-selection).
+   `nativeCliPath` and `AGY_ACP_CLI` must be the absolute path to an executable `agy` CLI; an invalid path fails instead of falling back to another runtime or account. Without an `agy` CLI, no runtime is selected unless you choose the standalone one, for example with `AGY_ACP_CLI=""`. See [Runtime selection](#runtime-selection).
 
 4. **Restart Gentle Shell / Pi and verify.** Run `/antigravity-acp setup` to verify the runtime and auth setup and refresh discovered `antigravity-acp-cli` models, then pick an `antigravity-acp-cli` model in `/model`. `/antigravity-acp doctor` only displays diagnostics; on the native `agy` backend it reports authentication as managed by `agy` and not checked. You can also set the mode interactively with `/antigravity-acp orchestrator auto`.
 
@@ -155,6 +155,8 @@ Native RDD/4R review tools (`gentle_review`, `gentle_review_capture`, `gentle_re
 > **Permission default:** `permissions` defaults to `"default"`, which asks before sensitive operations. `"yolo"` allows Antigravity-native commands and edits without confirmation and requires an explicit opt-in through `/antigravity-acp permissions yolo` or `config.json`. An invalid value or corrupt config fails closed to `"default"`. `full-delegation` automatically suppresses `--dangerously-skip-permissions`.
 >
 > **Upgrading:** earlier versions defaulted to `"yolo"` and could save it to `config.json`. A saved value is kept, and each interactive session start shows a warning while it is `"yolo"`; run `/antigravity-acp permissions default` to reset it. Automatic migration from another Pi profile (`~/.pi/agent`) or the legacy `gemini-acp-provider` directory never inherits `"yolo"`: it is downgraded to `"default"`, so `"yolo"` always requires explicit opt-in on the target profile.
+>
+> **Upgrading without `agy`:** earlier versions used, and could download, the standalone runtime when no `agy` CLI was found. That now needs an explicit choice; see [Upgrading from the implicit standalone fallback](#upgrading-from-the-implicit-standalone-fallback).
 
 ## Commands
 
@@ -179,7 +181,7 @@ Type `/antigravity-acp ` in Pi for subcommand completion. Running `/antigravity-
 | `tasks tail <id>` | Shows the last lines of one task log. |
 | `artifacts [conversationId]` | Lists files Antigravity produced for a conversation. |
 | `artifacts open <n>` | Opens the nth artifact with the platform handler. |
-| `logout` | Clears this Pi profile's Google login and saved ACP sessions; aliases: `account`, `switch-account`. For the native CLI backend, prints `agy` auth guidance instead. |
+| `logout` | Clears this Pi profile's Google login and saved ACP sessions; aliases: `account`, `switch-account`. For the native CLI backend, prints `agy` auth guidance instead; with no runtime selected, it deletes nothing and explains how to choose one. |
 | `qualify` | Runs the setup/qualification wizard (same flow as `setup`). |
 
 `/gemini-acp` remains a deprecated command alias for `/antigravity-acp`.
@@ -207,8 +209,8 @@ Environment overrides:
 
 | Variable | Effect |
 | --- | --- |
-| `AGY_ACP_CLI` | Absolute path to executable `agy`; overrides `nativeCliPath` and selects the native CLI backend. An empty value (`AGY_ACP_CLI=""`) selects the standalone runtime. |
-| `AGY_ACP_BIN` | Path to a standalone ACP server binary. Selects the standalone runtime over an `agy` found on `PATH`, but not over `AGY_ACP_CLI` or `nativeCliPath`. |
+| `AGY_ACP_CLI` | Absolute path to executable `agy`; overrides `nativeCliPath` and selects the native CLI backend. An empty value (`AGY_ACP_CLI=""`) explicitly selects the standalone runtime. |
+| `AGY_ACP_BIN` | Path to a standalone ACP server binary. Explicitly selects the standalone runtime over an `agy` found on `PATH`, but not over `AGY_ACP_CLI` or `nativeCliPath`. |
 | `PI_ANTIGRAVITY_AGY_BIN` | `agy` binary used by `ask_antigravity` headless runs (default: `agy` on `PATH`). Does not affect the ACP backend. |
 | `AGY_ACP_ORCHESTRATOR_MODE` | Overrides persisted `orchestratorMode` for `default`, `auto`, `organic`, and `full-delegation`. |
 | `GENTLE_PI_ORCHESTRATOR_MODE` | During `auto` resolution, forces `organic` or `full-delegation`. |
@@ -224,7 +226,7 @@ Environment overrides:
 | `default` | Standard provider behavior with normal Pi MCP tools and configured permissions. |
 | `auto` | Recommended for Gentle Shell Terminal and GPUI. Detects the active profile live per turn between `organic`, `full-delegation`, and `default`, without restarting or forking Gentle Shell. |
 | `organic` | Uses the unmodified `agy` profile; the coordinator executes understood work inline with native write and command tools available. |
-| `full-delegation` | Coordinator isolation on both native and standalone backends: restricted MCP projection omits mutating core Pi tools (`write`, `edit`, `bash`, `bash_background`, `powershell`, `codemode`) and forbids `yolo` (reported as `default`); the native CLI additionally gets an isolated `--gemini-dir` profile, provisioned `settings.json` denying direct `write_file(*)`/`command(*)`, allowing `mcp(pi-bridge/*)` in `default`/`auto_edit` and both `mcp(pi-bridge/*)` and `mcp(pi-ext/*)` when provider `permissions` is `"yolo"`, and suppressed `--dangerously-skip-permissions`. Remaining bridged Pi tools outside that excluded set are served by `pi-ext` when not packed eagerly into `pi-bridge`. Child workers with `GENTLE_PI_AGENTS_CHILD=1` bypass coordinator isolation. |
+| `full-delegation` | Coordinator isolation on both native and standalone backends: restricted MCP projection omits mutating core Pi tools (`write`, `edit`, `bash`, `bash_background`, `powershell`, `codemode`) and runs `yolo` as `default`, except for the `pi-ext` allowance described here; the native CLI additionally gets an isolated `--gemini-dir` profile, provisioned `settings.json` denying direct `write_file(*)`/`command(*)`, allowing `mcp(pi-bridge/*)` in `default`/`auto_edit` and both `mcp(pi-bridge/*)` and `mcp(pi-ext/*)` when provider `permissions` is `"yolo"`, and suppressed `--dangerously-skip-permissions`. Remaining bridged Pi tools outside that excluded set are served by `pi-ext` when not packed eagerly into `pi-bridge`. Child workers with `GENTLE_PI_AGENTS_CHILD=1` bypass coordinator isolation. |
 
 `auto` resolves from `GENTLE_PI_ORCHESTRATOR_MODE`, then active coordinator instructions, then `profiles.json` in the Gentle Shell config home (`GENTLE_PI_CONFIG_HOME`, `GENTLE_SHELL_CONFIG_HOME`, or `gentle-ai` beside the Pi agent directory). See [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) for details and the Section 6 notice.
 
@@ -247,17 +249,30 @@ The provider uses the first match:
 2. `nativeCliPath` in `config.json`.
 3. `AGY_ACP_BIN`, which selects the standalone runtime.
 4. The official `agy` CLI found in an absolute `PATH` directory.
-5. The official standalone runtime as a fallback.
+5. Otherwise, no runtime is selected.
+
+The standalone runtime is used only by explicit choice (`AGY_ACP_CLI=""` or `AGY_ACP_BIN`). An already installed one does not count as a choice.
+
+With no runtime selected, Pi and the extension still start, but the provider never starts, signs in to, checks for updates to, or downloads the standalone runtime. Turns, `/login`, `setup`, `quota`, `update`, and `logout` fail with a message that explains the options, and `doctor` and `status` report `Runtime: none selected`. If no login or API key is saved, Pi rejects a turn with its own sign-in error before it reaches the provider; `/login` then shows the options. The `antigravity-acp` provider stays registered, so saved model selections and credentials are kept.
+
+#### Upgrading from the implicit standalone fallback
+
+If you used the provider without an `agy` CLI, choose one of these and restart Pi:
+
+- **Recommended:** install the official `agy` CLI, sign in through it, and pick an `antigravity-acp-cli` model.
+- **Keep the standalone runtime:** start Pi with `AGY_ACP_CLI=""`, or set `AGY_ACP_BIN` to its binary, for example `~/.local/opt/agy-acp/current/agy_acp_server.par`. On Windows, use `AGY_ACP_BIN` if your shell cannot set an empty variable.
+
+Nothing is deleted: saved logins, sessions, models, and installed runtimes work again once the standalone runtime is chosen.
 
 ### Native `agy` CLI backend
 
 This is the preferred backend, used automatically when `agy` is on `PATH`. The provider runs `agy acp` in the Pi session's working directory and uses the CLI's own credentials without touching the standalone runtime's login. `/antigravity-acp setup` probes the CLI. Pi tools use the same authenticated loopback HTTP MCP bridge as the standalone backend, and no `mcp_config.json` is needed.
 
-The native backend does not support managed updates, Pi-side quota checks, or account changes. Cross-restart ACP session restoration is attempted through `session/resume` or `session/load` only when the CLI advertises those capabilities; otherwise a fresh session starts. `/antigravity-acp logout` prints `agy` auth guidance instead of clearing credentials. Set `AGY_ACP_CLI=""` to use the standalone runtime; an invalid explicit CLI path fails rather than falling back.
+The native backend does not support managed updates, Pi-side quota checks, or account changes. Cross-restart ACP session restoration is attempted through `session/resume` or `session/load` only when the CLI advertises those capabilities; otherwise a fresh session starts. `/antigravity-acp logout` prints `agy` auth guidance instead of clearing credentials. Set `AGY_ACP_CLI=""` to use the standalone runtime; an invalid explicit CLI path fails, and a missing `agy` never selects the standalone runtime.
 
 ### Standalone runtime discovery and environment
 
-- **Binary order:** `AGY_ACP_BIN` → managed `~/.local/opt/agy-acp/current/` → `~/.local/bin/agy_acp_server.par` → `agy_acp_server` on `PATH` → automatic download of a signed-catalog release from `dl.google.com`. A global `agy` command is not required for the standalone runtime.
+- **Binary order:** once the standalone runtime is explicitly selected, `AGY_ACP_BIN` → managed `~/.local/opt/agy-acp/current/` → `~/.local/bin/agy_acp_server.par` → `agy_acp_server` on `PATH` → automatic download of a signed-catalog release from `dl.google.com`. A global `agy` command is not required for the standalone runtime.
 - **Proxies:** Loopback MCP traffic bypasses proxies. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` are preserved. On macOS with no explicit proxy env, enabled system HTTP proxies are probed to avoid unsupported SOCKS auto-selection. Set `PI_ANTIGRAVITY_ACP_PROXY` to an HTTP/HTTPS URL to override child proxy settings without modifying the parent environment.
 - **Node and TLS:** Standalone Pi builds need `node` or `nodejs` on `PATH` (or `NODE` set). `SSL_CERT_FILE` is preserved, falling back to `NIX_SSL_CERT_FILE` or a system CA bundle.
 

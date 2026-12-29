@@ -26,6 +26,7 @@ import {
 	inspectRuntimeSetup,
 	updateAntigravityAcpRuntime,
 } from "../src/acp/setup.js";
+import { NO_RUNTIME_SELECTED } from "../src/acp/setup-errors.js";
 import {
 	isOrchestratorMode,
 	isPermissionMode,
@@ -67,6 +68,7 @@ export type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 // Instances sharing an event bus all hear each request; the first to claim it replies. Pi loads every
 // instance without a module cache, so the claims live on globalThis.
 const CLAIMED_QUOTA_REQUESTS = Symbol.for("pi-antigravity-acp:quota-requests");
+// SAFETY: only this module writes this Symbol.for key, and always with a WeakSet; before that it is undefined.
 const claimSlots = globalThis as unknown as Record<symbol, WeakSet<object> | undefined>;
 const claimedQuotaRequests = (claimSlots[CLAIMED_QUOTA_REQUESTS] ??= new WeakSet());
 
@@ -98,7 +100,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 
 	let modelRegistry: ExtensionContext["modelRegistry"] | undefined;
 	async function readQuota(registry: typeof modelRegistry) {
-		if (runtime.usesNativeCli) return runtime.quota(undefined);
+		if (runtime.runtimeKind !== "standalone") return runtime.quota(undefined);
 		const key = await registry?.getApiKeyForProvider(PROVIDER_ID);
 		if (!key) throw new Error("Sign in with /login antigravity-acp before checking quota.");
 		return runtime.quota(key);
@@ -290,6 +292,11 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				await runSetupWizard(ctx, runtime);
 				return;
 			}
+			if (runtime.runtimeKind === "none" &&
+				["update", "update-runtime", "logout", "account", "switch-account"].includes(command)) {
+				ctx.ui.notify(NO_RUNTIME_SELECTED, "error");
+				return;
+			}
 			if (command === "update" || command === "update-runtime") {
 				if (runtime.usesNativeCli) {
 					ctx.ui.notify("Update the native agy CLI with its own installer.", "info");
@@ -409,13 +416,19 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			}
 			let entry: string;
 			try {
+				runtime.assertRuntimeSelected();
 				entry = runtime.usesNativeCli ? `${runtime.nativeCliCommand()} acp` : resolveAntigravityAcpEntry();
 			} catch (error) {
 				entry = error instanceof Error ? error.message : String(error);
 			}
 			const snapshot = await runtime.snapshot(verbose);
 			let runtimeInfo: string[];
-			if (runtime.usesNativeCli) {
+			if (runtime.runtimeKind === "none") {
+				runtimeInfo = [
+					`Runtime: none selected; ACP SDK ${ACP_SDK_VERSION}, protocol ${ACP_PROTOCOL_VERSION}`,
+					entry,
+				];
+			} else if (runtime.usesNativeCli) {
 				runtimeInfo = [
 					`Runtime: native agy CLI (externally managed); ACP SDK ${ACP_SDK_VERSION}, protocol ${ACP_PROTOCOL_VERSION}`,
 					`Antigravity server: ${entry}`,
@@ -504,7 +517,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				return false;
 			}
 		});
-		if (runtime.usesNativeCli || config?.runtimeUpdates !== "notify") return;
+		if (runtime.runtimeKind !== "standalone" || config?.runtimeUpdates !== "notify") return;
 		try {
 			const update = await checkAntigravityAcpUpdate();
 			if (update.approvalPending) {

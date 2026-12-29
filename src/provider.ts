@@ -25,6 +25,8 @@ export function createAntigravityProvider(
 	{ contextWindow }: Pick<AntigravityAcpConfig, "contextWindow"> = loadConfig(),
 ): AntigravityProviderBundle {
 	// A stored standalone OAuth record takes precedence over ambient auth in Pi.
+	// With no runtime selected the standalone ID stays registered, so selections, credentials, and models
+	// saved while standalone was an implicit fallback still resolve and its turns explain what to choose.
 	const id = runtime.usesNativeCli ? NATIVE_PROVIDER_ID : PROVIDER_ID;
 	const catalog = (entries: readonly Model<"antigravity-acp">[]) =>
 		entries.map((entry) => ({ ...entry, provider: id, contextWindow: contextWindow ?? entry.contextWindow }));
@@ -84,6 +86,7 @@ export function createAntigravityProvider(
 			apiKey: {
 				name: "Antigravity Gemini API key",
 				async login(interaction) {
+					runtime.assertRuntimeSelected();
 					const key = await interaction.prompt({
 						type: "secret",
 						message: "Gemini API key",

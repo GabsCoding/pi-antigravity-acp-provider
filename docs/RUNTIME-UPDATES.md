@@ -1,5 +1,7 @@
 # Runtime updates
 
+This page applies only when the standalone runtime is explicitly selected with `AGY_ACP_CLI=""` or `AGY_ACP_BIN`. With the native `agy` CLI, or with no runtime selected, the provider performs no update checks, installs, or downloads, and leaves an already installed managed runtime untouched. The saved update mode applies again once the standalone runtime is selected. See [Runtime selection](../README.md#runtime-selection).
+
 The provider installs Google Antigravity ACP separately from the npm package. Managed installations default to automatic runtime updates and check at most once every 24 hours when Antigravity is first used. External executables selected through `AGY_ACP_BIN`, `~/.local/bin`, or `PATH` are never replaced.
 
 ## Trust model
@@ -43,6 +45,8 @@ if (status.managed && status.updateAvailable) {
   await updateAntigravityAcpRuntime(onProgress);
 }
 ```
+
+These functions act on the standalone runtime directly and do not check the runtime selection; call them only after the user has chosen it.
 
 For setup rather than an explicit forced update, `ensureAntigravityAcpReady(onProgress)` also supports this signed-release fallback. External runtimes remain owned by their own installer.
 

@@ -136,6 +136,8 @@ describe.skipIf(!enabled)("live Antigravity ACP qualification", () => {
 		const steer = "Change of task: answer exactly STEER_DELIVERED. Do not call any more tools.";
 		const request = "Read marker.txt using a file-reading tool and report its contents. Prefer the native file reader if available; otherwise use the pi_steering_read MCP tool. Do not guess or use a terminal.";
 		let nativeCalls = 0;
+		// This suite qualifies the standalone runtime, which is used only by explicit choice.
+		vi.stubEnv("AGY_ACP_CLI", "");
 		const runtime = new AntigravityRuntime((options) => connection({
 			...options,
 			env: credentials,

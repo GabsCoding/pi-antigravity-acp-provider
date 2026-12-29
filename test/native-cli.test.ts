@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerAntigravityAcp } from "../extensions/index.js";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { NATIVE_AUTH_GUIDANCE, NATIVE_PROVIDER_ID } from "../src/acp/native-cli.js";
-import { resolveNativeCliPath } from "../src/config.js";
+import { resolveRuntimeSelection } from "../src/config.js";
 import { createAntigravityProvider } from "../src/provider.js";
 import { projectModels, resolveAcpModelId } from "../src/models.js";
 import { AntigravityRuntime, PERMISSION_RESULT_KIND } from "../src/runtime.js";
@@ -1053,7 +1053,7 @@ describe("persistent orchestrator mode and native CLI path", () => {
 		fs.writeFileSync(file, JSON.stringify({ nativeCliPath: "  /opt/native/agy  ", orchestratorMode: "invalid-mode" }));
 		expect(loadConfig()).toMatchObject({ nativeCliPath: "/opt/native/agy" });
 		expect(loadConfig().orchestratorMode).toBeUndefined();
-		expect(resolveNativeCliPath()).toBe("/opt/native/agy");
+		expect(resolveRuntimeSelection()).toEqual({ kind: "native", cliPath: "/opt/native/agy" });
 
 		runtime = new AntigravityRuntime();
 		expect(runtime.usesNativeCli).toBe(true);
@@ -1062,9 +1062,9 @@ describe("persistent orchestrator mode and native CLI path", () => {
 		runtime = undefined;
 
 		vi.stubEnv("AGY_ACP_CLI", "");
-		expect(resolveNativeCliPath()).toBe("");
+		expect(resolveRuntimeSelection()).toEqual({ kind: "standalone" });
 		vi.stubEnv("AGY_ACP_CLI", process.execPath);
-		expect(resolveNativeCliPath()).toBe(process.execPath);
+		expect(resolveRuntimeSelection()).toEqual({ kind: "native", cliPath: process.execPath });
 		runtime = new AntigravityRuntime();
 		expect(runtime.nativeCliCommand()).toBe(process.execPath);
 
@@ -1073,7 +1073,7 @@ describe("persistent orchestrator mode and native CLI path", () => {
 		vi.stubEnv("AGY_ACP_CLI", undefined);
 		vi.stubEnv("AGY_ACP_BIN", undefined);
 		vi.stubEnv("PATH", "");
-		expect(resolveNativeCliPath()).toBeUndefined();
+		expect(resolveRuntimeSelection()).toEqual({ kind: "none" });
 	});
 });
 
@@ -1094,9 +1094,9 @@ describe("official agy CLI auto-discovery", () => {
 		const linked = path.join(root, "linked");
 		fs.mkdirSync(linked);
 		fs.symlinkSync(second, path.join(linked, "agy"));
-		const search = (...directories: string[]) => resolveNativeCliPath(missingConfig(), { PATH: directories.join(":") }, "linux");
-		expect(search(path.join(root, "absent"), path.dirname(first), path.dirname(second))).toBe(first);
-		expect(search(linked)).toBe(path.join(linked, "agy"));
+		const search = (...directories: string[]) => resolveRuntimeSelection(missingConfig(), { PATH: directories.join(":") }, "linux");
+		expect(search(path.join(root, "absent"), path.dirname(first), path.dirname(second))).toEqual({ kind: "native", cliPath: first });
+		expect(search(linked)).toEqual({ kind: "native", cliPath: path.join(linked, "agy") });
 
 		vi.stubEnv("AGY_ACP_CLI", undefined);
 		vi.stubEnv("AGY_ACP_BIN", undefined);
@@ -1115,10 +1115,10 @@ describe("official agy CLI auto-discovery", () => {
 		// Built by hand: path.join would collapse the parent component under test.
 		const directory = `${root}/releases/current/..`;
 		for (const PATH of [directory, `${directory}/`]) {
-			const resolved = resolveNativeCliPath(missingConfig(), { PATH }, "linux");
-			expect(resolved).toBe(`${directory}/agy`);
-			expect(fs.realpathSync.native(resolved!)).toBe(actual);
-			expect(fs.realpathSync.native(resolved!)).not.toBe(lexical);
+			const resolved = resolveRuntimeSelection(missingConfig(), { PATH }, "linux");
+			expect(resolved).toEqual({ kind: "native", cliPath: `${directory}/agy` });
+			expect(fs.realpathSync.native(`${directory}/agy`)).toBe(actual);
+			expect(fs.realpathSync.native(`${directory}/agy`)).not.toBe(lexical);
 		}
 	});
 
@@ -1127,10 +1127,10 @@ describe("official agy CLI auto-discovery", () => {
 		const plain = path.dirname(installAgy("plain", 0o644));
 		const folder = path.join(root, "folder");
 		fs.mkdirSync(path.join(folder, "agy"), { recursive: true });
-		const search = (...directories: string[]) => resolveNativeCliPath(missingConfig(), { PATH: directories.join(":") }, "linux");
-		expect(search("", relative, ".", plain, folder)).toBeUndefined();
+		const search = (...directories: string[]) => resolveRuntimeSelection(missingConfig(), { PATH: directories.join(":") }, "linux");
+		expect(search("", relative, ".", plain, folder)).toEqual({ kind: "none" });
 		const valid = installAgy("valid");
-		expect(search("", relative, ".", plain, folder, path.dirname(valid))).toBe(valid);
+		expect(search("", relative, ".", plain, folder, path.dirname(valid))).toEqual({ kind: "native", cliPath: valid });
 	});
 
 	it.skipIf(process.platform === "win32")("applies AGY_ACP_CLI, nativeCliPath, and AGY_ACP_BIN before PATH", () => {
@@ -1139,11 +1139,11 @@ describe("official agy CLI auto-discovery", () => {
 		const config = path.join(root, "config.json");
 		fs.writeFileSync(config, JSON.stringify({ nativeCliPath: "/configured/agy" }));
 
-		expect(resolveNativeCliPath(config, { PATH, AGY_ACP_CLI: "/explicit/agy", AGY_ACP_BIN: "/standalone" }, "linux")).toBe("/explicit/agy");
-		expect(resolveNativeCliPath(config, { PATH, AGY_ACP_CLI: "" }, "linux")).toBe("");
-		expect(resolveNativeCliPath(config, { PATH, AGY_ACP_BIN: "/standalone" }, "linux")).toBe("/configured/agy");
-		expect(resolveNativeCliPath(missingConfig(), { PATH, AGY_ACP_BIN: "/standalone" }, "linux")).toBeUndefined();
-		expect(resolveNativeCliPath(missingConfig(), { PATH, AGY_ACP_BIN: "  " }, "linux")).toBe(discovered);
+		expect(resolveRuntimeSelection(config, { PATH, AGY_ACP_CLI: "/explicit/agy", AGY_ACP_BIN: "/standalone" }, "linux")).toEqual({ kind: "native", cliPath: "/explicit/agy" });
+		expect(resolveRuntimeSelection(config, { PATH, AGY_ACP_CLI: "" }, "linux")).toEqual({ kind: "standalone" });
+		expect(resolveRuntimeSelection(config, { PATH, AGY_ACP_BIN: "/standalone" }, "linux")).toEqual({ kind: "native", cliPath: "/configured/agy" });
+		expect(resolveRuntimeSelection(missingConfig(), { PATH, AGY_ACP_BIN: "/standalone" }, "linux")).toEqual({ kind: "standalone" });
+		expect(resolveRuntimeSelection(missingConfig(), { PATH, AGY_ACP_BIN: "  " }, "linux")).toEqual({ kind: "native", cliPath: discovered });
 	});
 
 	it("discovers agy.exe or agy.com on Windows and never a command shim", () => {
@@ -1153,18 +1153,19 @@ describe("official agy CLI auto-discovery", () => {
 			return { isFile: () => true };
 		}) as never);
 		try {
-			const search = (PATH: string) => resolveNativeCliPath(missingConfig(), { PATH }, "win32");
-			expect(search("relative;C:\\shims;C:\\Program Files\\agy")).toBe("C:\\Program Files\\agy\\agy.exe");
-			expect(search("D:\\com")).toBe("D:\\com\\agy.com");
-			expect(search("C:\\shims")).toBeUndefined();
+			const search = (PATH: string) => resolveRuntimeSelection(missingConfig(), { PATH }, "win32");
+			expect(search("relative;C:\\shims;C:\\Program Files\\agy")).toEqual({ kind: "native", cliPath: "C:\\Program Files\\agy\\agy.exe" });
+			expect(search("D:\\com")).toEqual({ kind: "native", cliPath: "D:\\com\\agy.com" });
+			expect(search("C:\\shims")).toEqual({ kind: "none" });
 		} finally {
 			stat.mockRestore();
 		}
 	});
 
-	it("returns undefined when agy is not on PATH", () => {
-		expect(resolveNativeCliPath(missingConfig(), { PATH: root })).toBeUndefined();
-		expect(resolveNativeCliPath(missingConfig(), {})).toBeUndefined();
+	it("selects no runtime when agy is not on PATH and standalone was not chosen", () => {
+		expect(resolveRuntimeSelection(missingConfig(), { PATH: root })).toEqual({ kind: "none" });
+		expect(resolveRuntimeSelection(missingConfig(), {})).toEqual({ kind: "none" });
+		expect(resolveRuntimeSelection(missingConfig(), { PATH: root, AGY_ACP_BIN: "  " })).toEqual({ kind: "none" });
 	});
 });
 

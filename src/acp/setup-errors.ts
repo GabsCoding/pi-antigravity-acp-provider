@@ -1,5 +1,10 @@
 import { AntigravityAcpError, AcpOperationTimeoutError, errorMessage } from "./errors.js";
 
+export const NO_RUNTIME_SELECTED =
+	"No Antigravity runtime is selected. Install the official agy CLI so it is on PATH, or set nativeCliPath in the provider config.json " +
+	"or AGY_ACP_CLI to its absolute path. To use the standalone runtime instead, set AGY_ACP_CLI=\"\" or set AGY_ACP_BIN to its binary. " +
+	"Then restart Pi.";
+
 export function runtimeSetupError(cause: unknown, release: { platform: string; version: string }): AntigravityAcpError {
 	const intelInitializeHang = release.platform === "darwin-x86_64" &&
 		cause instanceof AcpOperationTimeoutError && cause.operation === "initialize";
