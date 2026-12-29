@@ -502,7 +502,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		}
 		if (ctx.hasUI && config?.permissions === "yolo") {
 			ctx.ui.notify(
-				"Antigravity permissions are set to yolo: tool calls are approved automatically. Run /antigravity-acp permissions default to turn this off.",
+				"The saved Antigravity permission is yolo: tool calls are approved automatically. In full-delegation mode this is limited to Pi extension tools on the native CLI. Run /antigravity-acp permissions default to turn this off.",
 				"warning",
 			);
 		}

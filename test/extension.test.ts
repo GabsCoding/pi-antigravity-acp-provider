@@ -616,7 +616,7 @@ describe("extension entry point", () => {
 	});
 
 	describe("saved yolo warning on session_start", () => {
-		const warning = "Antigravity permissions are set to yolo: tool calls are approved automatically. Run /antigravity-acp permissions default to turn this off.";
+		const warning = "The saved Antigravity permission is yolo: tool calls are approved automatically. In full-delegation mode this is limited to Pi extension tools on the native CLI. Run /antigravity-acp permissions default to turn this off.";
 		const configFile = () => path.join(root, "agent", "antigravity-acp-provider", "config.json");
 		const writeConfig = (config: object) => {
 			fs.mkdirSync(path.dirname(configFile()), { recursive: true });
