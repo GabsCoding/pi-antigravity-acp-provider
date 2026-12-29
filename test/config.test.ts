@@ -30,6 +30,62 @@ afterEach(() => {
 	for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
+/** Leaves a partial file behind, as a full disk would. */
+function failWritesPartway() {
+	const write = fs.writeFileSync;
+	vi.spyOn(fs, "writeFileSync").mockImplementation((target, _data, options) => {
+		write(target, "partial", options);
+		throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+	});
+}
+
+describe("writing the configuration", () => {
+	const original = JSON.stringify({ permissions: "default" });
+	function configFile() {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-write-"));
+		directories.push(directory);
+		const file = path.join(directory, "config.json");
+		fs.writeFileSync(file, original);
+		return file;
+	}
+
+	it.skipIf(process.platform === "win32").each(["symlink", "regular file"])(
+		"leaves a %s planted at the old pid-only temporary path untouched", (planted) => {
+			const file = configFile();
+			const other = path.join(path.dirname(file), "other.txt");
+			fs.writeFileSync(other, "untouched");
+			const temporary = `${file}.${process.pid}.tmp`;
+			if (planted === "symlink") fs.symlinkSync(other, temporary);
+			else fs.writeFileSync(temporary, "untouched");
+
+			savePermissionMode("auto_edit", file);
+			expect(fs.readFileSync(other, "utf8")).toBe("untouched");
+			expect(fs.readFileSync(temporary, "utf8")).toBe("untouched");
+			expect(fs.lstatSync(temporary).isSymbolicLink()).toBe(planted === "symlink");
+			expect(fs.lstatSync(file).isFile()).toBe(true);
+			expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+			expect(loadConfig(file).permissions).toBe("auto_edit");
+			expect(fs.readdirSync(path.dirname(file)).sort()).toEqual(["config.json", path.basename(temporary), "other.txt"]);
+		},
+	);
+
+	it("keeps the old config and no temporary file when the write fails", () => {
+		const file = configFile();
+		failWritesPartway();
+		expect(() => savePermissionMode("auto_edit", file)).toThrow("disk full");
+		expect(fs.readFileSync(file, "utf8")).toBe(original);
+		expect(fs.readdirSync(path.dirname(file))).toEqual(["config.json"]);
+	});
+
+	it("keeps the old config and no temporary file when the rename fails", () => {
+		const file = configFile();
+		vi.spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("rename failed"); });
+		expect(() => savePermissionMode("auto_edit", file)).toThrow("rename failed");
+		expect(fs.readFileSync(file, "utf8")).toBe(original);
+		expect(fs.readdirSync(path.dirname(file))).toEqual(["config.json"]);
+	});
+});
+
 describe("context window configuration", () => {
 	function configFile() {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-context-window-"));
@@ -335,7 +391,7 @@ describe("permission configuration", () => {
 		});
 
 		it.skipIf(process.platform === "win32").each(["symlink to the source", "symlink to another file", "regular file"])(
-			"does not write through a %s planted at a predictable temporary path", (planted) => {
+			"leaves a %s planted at the old pid-only temporary path untouched", (planted) => {
 				const content = JSON.stringify({ permissions: "yolo", ...settings });
 				const { source, target } = migrationFrom(content);
 				const other = path.join(path.dirname(source), "other.txt");
@@ -357,6 +413,13 @@ describe("permission configuration", () => {
 				expect(fs.readdirSync(path.dirname(target)).sort()).toEqual(["config.json", path.basename(temporary)]);
 			},
 		);
+
+		it("leaves no temporary file when the write fails", () => {
+			const { target } = migrationFrom(JSON.stringify(settings));
+			failWritesPartway();
+			expect(loadConfig().permissions).toBe("default");
+			expect(fs.readdirSync(path.dirname(target))).toEqual([]);
+		});
 
 		describe("without hard-link support", () => {
 			const content = JSON.stringify({

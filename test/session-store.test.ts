@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AcpSessionStore, resolveSessionStorePath } from "../src/acp/session-store.js";
 
@@ -9,6 +9,7 @@ const roots: string[] = [];
 const originalPiCodingAgentDir = process.env.PI_CODING_AGENT_DIR;
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	if (originalPiCodingAgentDir === undefined) {
 		delete process.env.PI_CODING_AGENT_DIR;
 	} else {
@@ -99,5 +100,60 @@ describe("AcpSessionStore", () => {
 
 		expect(fs.existsSync(expectedFile)).toBe(true);
 		expect(new AcpSessionStore().get("pi-custom-1")?.acpSessionId).toBe("acp-custom-1");
+	});
+
+	describe("writing", () => {
+		const record = {
+			piSessionId: "pi-1", acpSessionId: "acp-1", acpModelId: "auto", credentialId: "ambient", cwd: "/tmp/project",
+			messageCount: 1, historyFingerprint: "abc", lastActive: Date.now(),
+		};
+		function savedStore() {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-sessions-write-"));
+			roots.push(root);
+			const file = path.join(root, "sessions.json");
+			const store = new AcpSessionStore(file);
+			store.save(record);
+			return { root, file, store };
+		}
+
+		it.skipIf(process.platform === "win32").each(["symlink", "regular file"])(
+			"leaves a %s planted at the old pid-only temporary path untouched", (planted) => {
+				const { root, file, store } = savedStore();
+				const other = path.join(root, "other.txt");
+				fs.writeFileSync(other, "untouched");
+				const temporary = `${file}.${process.pid}.tmp`;
+				if (planted === "symlink") fs.symlinkSync(other, temporary);
+				else fs.writeFileSync(temporary, "untouched");
+
+				store.save({ ...record, acpSessionId: "acp-2" });
+				expect(fs.readFileSync(other, "utf8")).toBe("untouched");
+				expect(fs.readFileSync(temporary, "utf8")).toBe("untouched");
+				expect(fs.lstatSync(temporary).isSymbolicLink()).toBe(planted === "symlink");
+				expect(fs.lstatSync(file).isFile()).toBe(true);
+				expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+				expect(store.get("pi-1")?.acpSessionId).toBe("acp-2");
+				expect(fs.readdirSync(root).sort()).toEqual(["other.txt", "sessions.json", path.basename(temporary)]);
+			},
+		);
+
+		it("keeps the old records and no temporary file when the write fails", () => {
+			const { root, store } = savedStore();
+			const write = fs.writeFileSync;
+			vi.spyOn(fs, "writeFileSync").mockImplementation((target, _data, options) => {
+				write(target, "partial", options);
+				throw new Error("disk full");
+			});
+			expect(() => store.save({ ...record, acpSessionId: "acp-2" })).toThrow("disk full");
+			expect(store.get("pi-1")?.acpSessionId).toBe("acp-1");
+			expect(fs.readdirSync(root)).toEqual(["sessions.json"]);
+		});
+
+		it("keeps the old records and no temporary file when the rename fails", () => {
+			const { root, store } = savedStore();
+			vi.spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("rename failed"); });
+			expect(() => store.save({ ...record, acpSessionId: "acp-2" })).toThrow("rename failed");
+			expect(store.get("pi-1")?.acpSessionId).toBe("acp-1");
+			expect(fs.readdirSync(root)).toEqual(["sessions.json"]);
+		});
 	});
 });

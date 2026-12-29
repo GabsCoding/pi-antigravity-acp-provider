@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { renderRuns, stopRuns } from "../src/tasks/commands.js";
 import { formatBackgroundResult, MAX_DELIVERY_CHARS } from "../src/tasks/deliver.js";
 import {
 	ASK_TOOL_NAME,
@@ -39,6 +40,8 @@ import {
 	createFakeExtensionApi,
 	type FakeProviderRegistry,
 } from "./helpers/fake-extension-api.js";
+
+const CAP_REFUSAL = `${MAX_CONCURRENT} ask_antigravity runs are already in flight, foreground and background combined. Wait for one to finish, or stop a background run with /antigravity-acp stop <runId>; stopped runs count until they exit.`;
 
 const spawnMock = vi.hoisted(() => ({
 	active: false,
@@ -618,9 +621,10 @@ describe("ask tool headless hardening", () => {
 	});
 
 	it.each([
-		["the concurrency cap is reached", "concurrency", `${MAX_CONCURRENT} background runs are already in flight`],
-		["the registry is disposed", "disposed", "background runs are shutting down"],
-	] as const)("spawns nothing and reads no context when %s", async (_name, reason, message) => {
+		["the concurrency cap is reached", "concurrency", CAP_REFUSAL, true],
+		["the registry is disposed", "disposed", "background runs are shutting down", true],
+		["the registry is disposed and the run is foreground", "disposed", "background runs are shutting down", false],
+	] as const)("spawns nothing and reads no context when %s", async (_name, reason, message, background) => {
 		const registry = new BackgroundRegistry();
 		if (reason === "disposed") registry.disposeAll();
 		else {
@@ -634,7 +638,7 @@ describe("ask tool headless hardening", () => {
 			const { tool, ctx } = askFixture({ registry });
 			const result = await tool.execute(
 				"call",
-				{ prompt: "one too many", background: true, includeContext: "full" },
+				{ prompt: "one too many", background, includeContext: "full" },
 				new AbortController().signal,
 				() => {},
 				{ ...ctx, sessionManager: { ...ctx.sessionManager, getEntries } } as never,
@@ -646,6 +650,195 @@ describe("ask tool headless hardening", () => {
 		} finally {
 			resetSpawnMock();
 		}
+	});
+
+	describe("shared foreground and background cap", () => {
+		let agentDir: string;
+
+		beforeEach(async () => {
+			agentDir = await mkdtemp(path.join(os.tmpdir(), "acp-agent-"));
+			vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+			spawnMock.active = true;
+		});
+
+		afterEach(async () => {
+			resetSpawnMock();
+			await rm(agentDir, { recursive: true, force: true });
+		});
+
+		function capFixture() {
+			const registry = new BackgroundRegistry();
+			const { pi, tool, ctx } = askFixture({ registry });
+			const children: ReturnType<typeof fakeSpawnedChild>[] = [];
+			spawnMock.factory = () => {
+				const child = fakeSpawnedChild();
+				children.push(child);
+				return child;
+			};
+			const ask = (params: Record<string, unknown> = {}, signal = new AbortController().signal, context: object = ctx) =>
+				tool.execute("call", { prompt: "x", ...params }, signal, () => {}, context as never);
+			return { registry, pi, ctx, children, ask };
+		}
+
+		it.each([false, true])("refuses before spawning when mixed runs fill the cap (background=%s)", async (background) => {
+			const { registry, ctx, children, ask } = capFixture();
+			const foreground = [ask(), ask()];
+			const started = await ask({ background: true });
+			expect(textOf(started)).toContain(`(3/${MAX_CONCURRENT} slots in use, counting foreground and stopping runs)`);
+			await ask({ background: true });
+			expect(children).toHaveLength(MAX_CONCURRENT);
+			const getEntries = vi.fn(() => []);
+
+			const refused = await ask({ background, includeContext: "full" }, undefined, {
+				...ctx, sessionManager: { ...ctx.sessionManager, getEntries },
+			});
+
+			expect(refused).toMatchObject({ isError: true, details: { conversationId: null, status: "refused" } });
+			expect(textOf(refused)).toBe(CAP_REFUSAL);
+			expect(children).toHaveLength(MAX_CONCURRENT);
+			expect(getEntries).not.toHaveBeenCalled();
+
+			for (const child of children) child.emit("close", 0);
+			await Promise.all(foreground);
+			expect(registry.reserveForeground().ok).toBe(true);
+		});
+
+		it.each(["success", "error", "abort", "spawn throw", "transcript write failure"])("releases the foreground slot on %s", async (outcome) => {
+			const { ctx, children, ask } = capFixture();
+			const succeed = spawnMock.factory!;
+			const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+				throw new Error("ESRCH");
+			});
+			const writeSpy = vi.spyOn(fs, "writeFileSync");
+			try {
+				for (let index = 0; index < MAX_CONCURRENT; index += 1) {
+					const controller = new AbortController();
+					if (outcome === "spawn throw") {
+						spawnMock.factory = () => {
+							throw new Error("spawn failed");
+						};
+						await expect(ask()).rejects.toThrow("spawn failed");
+						continue;
+					}
+					if (outcome === "transcript write failure") {
+						writeSpy.mockImplementationOnce(() => {
+							throw new Error("disk full");
+						});
+						const getEntries = () => [{ type: "message", message: { role: "user", content: "hello" } }];
+						await expect(ask({ includeContext: "full" }, undefined, {
+							...ctx, sessionManager: { ...ctx.sessionManager, getEntries },
+						})).rejects.toThrow("disk full");
+						continue;
+					}
+					const pending = ask({}, controller.signal);
+					if (outcome === "abort") controller.abort();
+					children.at(-1)!.emit("close", outcome === "success" ? 0 : 1);
+					expect((await pending).isError).toBe(outcome !== "success");
+				}
+				spawnMock.factory = succeed;
+				// Every slot must be free again, not just one.
+				const spawned = children.length;
+				const pending = Array.from({ length: MAX_CONCURRENT }, () => ask());
+				expect(children).toHaveLength(spawned + MAX_CONCURRENT);
+				for (const child of children.slice(spawned)) child.emit("close", 0);
+				for (const result of await Promise.all(pending)) expect(result.isError).toBe(false);
+			} finally {
+				writeSpy.mockRestore();
+				killSpy.mockRestore();
+			}
+		});
+
+		it.each(["stop one", "stop all", "complete, then stop"])("frees one slot only once the process exits: %s", async (scenario) => {
+			const { registry, pi, children, ask } = capFixture();
+			const sendMessage = vi.fn();
+			Object.assign(pi.api, { sendMessage });
+			const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+				throw new Error("ESRCH");
+			});
+			const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+			const pending: ReturnType<typeof ask>[] = [];
+			try {
+				const id = /Started (bg_\w+)/.exec(textOf(await ask({ background: true })))![1]!;
+				for (let index = 1; index < MAX_CONCURRENT; index += 1) await ask({ background: true });
+				const stop = (runId?: string) => withBackgroundRegistry(registry, () => stopRuns(runId));
+				if (scenario === "complete, then stop") {
+					children[0]!.emit("close", 0);
+					await flush();
+					expect(sendMessage).toHaveBeenCalledTimes(1);
+				} else {
+					const all = scenario === "stop all";
+					expect(stop(all ? undefined : id)).toBe(all ? `Stopped ${MAX_CONCURRENT} background run(s).` : `Stopped ${id}.`);
+					const visible = all ? 0 : MAX_CONCURRENT - 1;
+					expect(registry.activeCount()).toBe(visible);
+					expect(listRunRecords()).toHaveLength(visible);
+					for (const background of [true, false]) {
+						const refused = ask({ background });
+						// A wrongly accepted foreground run would otherwise wait forever.
+						if (children.length > MAX_CONCURRENT) children.at(-1)!.emit("close", 0);
+						expect(textOf(await refused)).toBe(CAP_REFUSAL);
+					}
+					expect(children).toHaveLength(MAX_CONCURRENT);
+					children[0]!.emit("close", 1);
+					await flush();
+					expect(sendMessage).not.toHaveBeenCalled();
+				}
+				// The run is over: stopping or closing it again must not free a second slot.
+				expect(stop(id)).toBe(`No running background run matches ${id}.`);
+				children[0]!.emit("close", 1);
+				await flush();
+
+				pending.push(ask());
+				expect(children).toHaveLength(MAX_CONCURRENT + 1);
+				expect(textOf(await ask({ background: true }))).toBe(CAP_REFUSAL);
+				expect(children).toHaveLength(MAX_CONCURRENT + 1);
+			} finally {
+				for (const child of children) child.emit("close", 0);
+				await Promise.all(pending);
+				await flush();
+				killSpy.mockRestore();
+			}
+		});
+
+		it.each([
+			[0, "none", "No background runs. Capacity 4."],
+			[2, "none", "Background runs (2/4):"],
+			[0, "foreground", "No background runs. 1/4 slots in use, counting foreground and stopping runs."],
+			[2, "foreground", "Background runs (2; 3/4 slots in use, counting foreground and stopping runs):"],
+			[0, "stopping", "No background runs. 1/4 slots in use, counting foreground and stopping runs."],
+			[2, "stopping", "Background runs (2; 3/4 slots in use, counting foreground and stopping runs):"],
+		] as const)("renders %i background runs with other slots held by: %s", (count, other, header) => {
+			const registry = new BackgroundRegistry();
+			if (other === "foreground") registry.reserveForeground();
+			if (other === "stopping") {
+				const stopped = registry.begin({ prompt: "stopped", handle: handle().handle });
+				if (stopped.ok) registry.stop(stopped.run.id);
+			}
+			for (let index = 0; index < count; index += 1) registry.begin({ prompt: "p", handle: handle().handle });
+			const entries = registry.list().filter((run) => !run.settled).map((run) => `• ${run.id} (0s) — p`);
+			expect(entries).toHaveLength(count);
+			expect(withBackgroundRegistry(registry, renderRuns)).toBe([header, ...entries].join("\n"));
+		});
+
+		it("keeps foreground runs out of the run list, ledger, stop command and notices while still counting them", async () => {
+			const { registry, pi, children, ask } = capFixture();
+			const sendMessage = vi.fn();
+			Object.assign(pi.api, { sendMessage });
+			const pending = Array.from({ length: MAX_CONCURRENT }, () => ask());
+
+			expect(registry.list()).toEqual([]);
+			expect(listRunRecords()).toEqual([]);
+			expect(withBackgroundRegistry(registry, renderRuns)).toBe(
+				`No background runs. ${MAX_CONCURRENT}/${MAX_CONCURRENT} slots in use, counting foreground and stopping runs.`,
+			);
+			expect(withBackgroundRegistry(registry, () => stopRuns())).toBe("No background runs to stop.");
+			for (const child of children) expect(child.kill).not.toHaveBeenCalled();
+			// Stopping background runs resets the registry, but these agy processes are still alive.
+			expect(textOf(await ask())).toBe(CAP_REFUSAL);
+
+			for (const child of children) child.emit("close", 0);
+			await Promise.all(pending);
+			expect(sendMessage).not.toHaveBeenCalled();
+		});
 	});
 
 	it("removes the transcript file when spawning throws synchronously", async () => {

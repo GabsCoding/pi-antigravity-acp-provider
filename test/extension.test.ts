@@ -615,6 +615,46 @@ describe("extension entry point", () => {
 		);
 	});
 
+	describe("saved yolo warning on session_start", () => {
+		const warning = "Antigravity permissions are set to yolo: tool calls are approved automatically. Run /antigravity-acp permissions default to turn this off.";
+		const configFile = () => path.join(root, "agent", "antigravity-acp-provider", "config.json");
+		const writeConfig = (config: object) => {
+			fs.mkdirSync(path.dirname(configFile()), { recursive: true });
+			fs.writeFileSync(configFile(), JSON.stringify(config));
+		};
+
+		it.each(["", process.execPath])("warns once and keeps the saved value with AGY_ACP_CLI=%j", async (cli) => {
+			vi.stubEnv("AGY_ACP_CLI", cli);
+			writeConfig({ permissions: "yolo" });
+			const saved = fs.readFileSync(configFile(), "utf8");
+			const { ctx } = await load("saved-yolo");
+			expect(ctx.ui.notify.mock.calls).toEqual([[warning, "warning"]]);
+			expect(fs.readFileSync(configFile(), "utf8")).toBe(saved);
+		});
+
+		it.each(["default", "auto_edit", undefined])("shows nothing when permissions is %s", async (permissions) => {
+			writeConfig({ permissions });
+			const { ctx } = await load("no-yolo");
+			expect(ctx.ui.notify).not.toHaveBeenCalled();
+		});
+
+		it("shows nothing without a UI", async () => {
+			const { pi } = await load("headless-yolo");
+			writeConfig({ permissions: "yolo" });
+			const ctx = { ...createFakeContext({ sessionId: "headless-yolo", cwd: root }), hasUI: false };
+			await pi.emit("session_start", {}, ctx as never);
+			expect(ctx.ui.notify).not.toHaveBeenCalled();
+		});
+
+		it("starts the session when the config cannot be loaded", async () => {
+			vi.stubEnv("AGY_ACP_CLI", "");
+			const { pi, ctx } = await load("bad-config");
+			writeConfig({ permissions: "yolo", contextWindow: "invalid" });
+			await expect(pi.emit("session_start", {}, ctx)).resolves.toBeUndefined();
+			expect(ctx.ui.notify).not.toHaveBeenCalled();
+		});
+	});
+
 	it("lists default first in the standalone setup wizard", async () => {
 		vi.stubEnv("AGY_ACP_BIN", process.execPath);
 		const { pi, ctx } = await load("wizard-choices");

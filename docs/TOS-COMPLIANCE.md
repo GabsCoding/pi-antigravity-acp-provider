@@ -2,7 +2,7 @@
 
 How `pi-antigravity-acp-provider` is designed to stay within Section 6 of the [Google Antigravity Additional Terms](https://antigravity.google/terms/), with the source file behind each claim and the risks that remain.
 
-> This is an informational notice, not legal advice, and it is not endorsed by Google. Google owns the final interpretation of its terms.
+> This is an informational notice, not legal advice, and Google has not endorsed or approved this extension. Using the official ACP interface is not by itself proof of compliance; Google owns the final interpretation of its terms.
 
 For mode behavior and configuration details, see [Operating Modes and Antigravity Terms](./OPERATING-MODES-AND-TOS.md).
 
@@ -75,8 +75,8 @@ The official ACP server performs the Google login and owns the resulting credent
 Antigravity keeps its own agent loop, reasoning, tool selection, and execution control. The provider sends turns through ACP `session/prompt`.
 
 - **Pi tools:** `pi-bridge` and `pi-ext` expose Gentle Shell / Pi tools over HTTP MCP, bound to `127.0.0.1` and protected by a bearer token. Results of `tools/call` return directly to Antigravity's active agent loop.
-- **Headless delegation:** `ask_antigravity` runs the official CLI as `agy -p <prompt> --output-format json`. It uses `agy` from `PATH`, or `PI_ANTIGRAVITY_AGY_BIN` when set.
-- **Subagents and reviews:** Pi subagents and the RDD/4R review tools (`gentle_review*`, except the internal `gentle_review_scope`) are ordinary MCP tools.
+- **Headless delegation:** `ask_antigravity` runs the official CLI as `agy -p <prompt> --output-format json`. It uses `agy` from `PATH`, or `PI_ANTIGRAVITY_AGY_BIN` when set. Foreground and background runs share a cap of four per extension instance (`src/tasks/registry.ts`).
+- **Subagents and reviews:** Pi subagents and the RDD/4R review tools (`gentle_review*`, except the internal `gentle_review_scope`) are ordinary MCP tools. Provider sessions, including those of Pi subagents, have no global cap.
 - **Persistent sessions:** saved sessions are restored through ACP `session/resume` or `session/load` when the runtime advertises them. Otherwise the provider starts a new session.
 
 ## Operating modes audit
@@ -107,12 +107,13 @@ The provider intentionally does **not** strip or falsify its client identity, or
 
 ## Residual risks
 
-These points depend on how Google interprets Clause 6(b):
+These points depend on how Google interprets Clause 6:
 
 1. **Pi context framing.** Pi's instructions are sent as prompt context under `# Pi session instructions`. Extensive host instructions could be read as an external harness directing the agent.
-2. **`full-delegation` isolation.** This mode uses supported mechanisms (`settings.json` and MCP), but it limits the coordinator's native writes and commands while Pi directs more of the orchestration. Prefer `auto` or `organic` unless you need the isolation.
-3. **Standalone fallback.** Google's documentation and the registry now center on `agy acp`. Install the official CLI to use the primary path.
-4. **Saved `yolo` settings.** Earlier versions defaulted to `"yolo"`, and saving any provider setting could write that value to `config.json`. Upgrading keeps the saved value, even if you never chose it. Check `permissions` in `config.json` and reset it with `/antigravity-acp permissions default`. Automatic migration from another Pi profile (`~/.pi/agent`) or the legacy `gemini-acp-provider` directory never inherits `"yolo"`: it is downgraded to `"default"`, so `"yolo"` always requires explicit opt-in on the target profile.
+2. **`full-delegation` isolation.** This mode uses supported mechanisms (`settings.json` and MCP), but it limits the coordinator's native writes and commands while Pi directs more of the orchestration, which makes it a gray area. Prefer `organic` with `permissions: "default"` unless you need the isolation; `auto` can select this mode.
+3. **Heavy unattended automation.** Many or long runs without a person present are a gray area in any mode, and the `ask_antigravity` cap does not bound provider sessions. Keep a person present.
+4. **Standalone fallback.** Google's documentation and the registry now center on `agy acp`. Install the official CLI to use the primary path.
+5. **Saved `yolo` settings.** Earlier versions defaulted to `"yolo"`, and saving any provider setting could write that value to `config.json`. Upgrading keeps the saved value, even if you never chose it. Each interactive session start warns while the value is `"yolo"`; reset it with `/antigravity-acp permissions default`. Automatic migration from another Pi profile (`~/.pi/agent`) or the legacy `gemini-acp-provider` directory never inherits `"yolo"`: it is downgraded to `"default"`, so `"yolo"` always requires explicit opt-in on the target profile.
 
 User configuration can also change this posture. Google can revise its terms at any time, so review them when you update `agy` or change modes.
 

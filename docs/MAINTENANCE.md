@@ -17,7 +17,7 @@ Pin ACP SDK updates and keep model-selection, usage, cancellation, permission, a
 
 ## Profiles
 
-`PI_CODING_AGENT_DIR` isolates provider configuration, saved ACP bindings, and per-profile Google credentials (`$PI_CODING_AGENT_DIR/antigravity-acp-provider/gemini/antigravity-acp/`). Initial configuration migration copies only permission/update settings, preserves the source, and never overwrites an existing target. Sessions and credentials are not copied. The managed ACP runtime installation under `~/.local/opt/agy-acp/` is shared across Pi profiles.
+`PI_CODING_AGENT_DIR` isolates provider configuration, saved ACP bindings, and per-profile Google credentials (`$PI_CODING_AGENT_DIR/antigravity-acp-provider/gemini/antigravity-acp/`). Initial configuration migration copies the provider settings but downgrades `permissions: "yolo"` to `"default"`, preserves the source, and never overwrites an existing target. Sessions and credentials are not copied. The managed ACP runtime installation under `~/.local/opt/agy-acp/` is shared across Pi profiles.
 
 ## Release checklist
 

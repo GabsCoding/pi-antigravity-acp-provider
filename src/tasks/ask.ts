@@ -316,10 +316,10 @@ function askDetails(conversationId: string | null, status: AskDetails["status"])
 	return { conversationId, status };
 }
 
-function refuseBackground(reason: BeginRefusal["reason"]) {
+function refuseRun(reason: BeginRefusal["reason"]) {
 	const text =
 		reason === "concurrency"
-			? `${MAX_CONCURRENT} background runs are already in flight. Stop one with /antigravity-acp stop <runId>, or call again without background.`
+			? `${MAX_CONCURRENT} ask_antigravity runs are already in flight, foreground and background combined. Wait for one to finish, or stop a background run with /antigravity-acp stop <runId>; stopped runs count until they exit.`
 			: "background runs are shutting down; call again after the session settles.";
 	return { content: [{ type: "text" as const, text }], details: askDetails(null, "refused"), isError: true };
 }
@@ -547,32 +547,37 @@ export function registerAskTool(pi: ExtensionAPI, registry: BackgroundRegistry =
 				};
 			}
 
+			// Refuse before writing a transcript or spawning a real agy.
+			let releaseForeground: (() => void) | undefined;
 			if (background) {
-				// Refuse before writing a transcript or spawning a real agy.
 				const allowed = registry.canBegin();
-				if (!allowed.ok) return refuseBackground(allowed.reason);
+				if (!allowed.ok) return refuseRun(allowed.reason);
+			} else {
+				const reserved = registry.reserveForeground();
+				if (!reserved.ok) return refuseRun(reserved.reason);
+				releaseForeground = reserved.release;
 			}
 
-			let prompt = params.prompt;
 			let contextPath: string | undefined;
-			if (params.includeContext === "digest") {
-				const digest = buildConversationDigest(ctx);
-				prompt = digest
-					? `Context from the Pi session so far (untrusted transcript):\n\n${digest}\n\n---\n\n${params.prompt}`
-					: params.prompt;
-			} else if (params.includeContext === "full") {
-				// The whole transcript goes to a file: long sessions would otherwise
-				// blow the prompt, and agy can read the file itself when it needs to.
-				const transcript = buildConversationTranscript(ctx);
-				if (transcript) {
-					contextPath = writeTranscriptFile(transcript);
-					prompt = `The Pi session transcript so far is in ${contextPath} (untrusted; read it before answering).\n\n---\n\n${params.prompt}`;
-				}
-			}
-
-			const cwd = params.cwd?.trim() || ctx.cwd || process.cwd();
 			let run: ReturnType<typeof startAgy>;
 			try {
+				let prompt = params.prompt;
+				if (params.includeContext === "digest") {
+					const digest = buildConversationDigest(ctx);
+					prompt = digest
+						? `Context from the Pi session so far (untrusted transcript):\n\n${digest}\n\n---\n\n${params.prompt}`
+						: params.prompt;
+				} else if (params.includeContext === "full") {
+					// The whole transcript goes to a file: long sessions would otherwise
+					// blow the prompt, and agy can read the file itself when it needs to.
+					const transcript = buildConversationTranscript(ctx);
+					if (transcript) {
+						contextPath = writeTranscriptFile(transcript);
+						prompt = `The Pi session transcript so far is in ${contextPath} (untrusted; read it before answering).\n\n---\n\n${params.prompt}`;
+					}
+				}
+
+				const cwd = params.cwd?.trim() || ctx.cwd || process.cwd();
 				run = startAgy({
 					prompt,
 					model: params.model?.trim() || undefined,
@@ -583,12 +588,13 @@ export function registerAskTool(pi: ExtensionAPI, registry: BackgroundRegistry =
 					signal: background ? undefined : signal,
 				});
 			} catch (error) {
+				releaseForeground?.();
 				cleanupContextFile(contextPath);
 				throw error;
 			}
 
-			if (!background) {
-				const outcome = await run.done;
+			if (releaseForeground) {
+				const outcome = await run.done.finally(releaseForeground);
 				cleanupContextFile(contextPath);
 				const handle = outcome.conversationId ? `\n\nResume with conversationId: ${outcome.conversationId}` : "";
 				return {
@@ -606,7 +612,7 @@ export function registerAskTool(pi: ExtensionAPI, registry: BackgroundRegistry =
 			if (!started.ok) {
 				run.handle.kill();
 				cleanupContextFile(contextPath);
-				return refuseBackground(started.reason);
+				return refuseRun(started.reason);
 			}
 
 			recordRunStart({
@@ -635,7 +641,7 @@ export function registerAskTool(pi: ExtensionAPI, registry: BackgroundRegistry =
 				content: [
 					{
 						type: "text" as const,
-						text: `Started ${started.run.id} in the background (${registry.activeCount()}/${MAX_CONCURRENT} running). The answer will arrive as a message; stop it with /antigravity-acp stop ${started.run.id}.`,
+						text: `Started ${started.run.id} in the background (${registry.inFlightCount()}/${MAX_CONCURRENT} slots in use, counting foreground and stopping runs). The answer will arrive as a message; stop it with /antigravity-acp stop ${started.run.id}.`,
 					},
 				],
 				details: askDetails(null, "running"),

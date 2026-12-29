@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { Open, type File as ZipFile } from "unzipper";
 
 import { loadConfig, type RuntimeUpdateMode } from "../config.js";
+import { withPrivateTempFile } from "../private-temp-file.js";
 import { resolveAntigravityAcpLaunch, type AntigravityLaunch } from "./antigravity.js";
 import { fileBackedAcpEnvironment, providerAcpDirectory } from "./credential-storage.js";
 import { AntigravityAcpConnection } from "./connection.js";
@@ -583,9 +584,7 @@ export function adoptLegacyCurrentRelease(root: string, release: ResolvedRuntime
 			harnessBytes: release.harnessBytes,
 			installedAt: typeof legacy.installedAt === "string" ? legacy.installedAt : new Date().toISOString(),
 		};
-		const temporary = `${file}.${process.pid}.tmp`;
-		fs.writeFileSync(temporary, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
-		fs.renameSync(temporary, file);
+		withPrivateTempFile(file, `${JSON.stringify(record, null, 2)}\n`, (temporary) => fs.renameSync(temporary, file));
 	} catch {
 		// A legacy install is adopted only when every signed field can be proven.
 	}
@@ -617,13 +616,11 @@ function readCachedManifest(): CachedManifest | undefined {
 function writeCachedManifest(manifest: TrustedRuntimeManifest): void {
 	const file = manifestCachePath();
 	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-	const temporary = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(
-		temporary,
+	withPrivateTempFile(
+		file,
 		`${JSON.stringify({ checkedAt: Date.now(), manifest: JSON.stringify(manifest) }, null, 2)}\n`,
-		{ mode: 0o600 },
+		(temporary) => fs.renameSync(temporary, file),
 	);
-	fs.renameSync(temporary, file);
 }
 
 function manifestCachePath(): string {
@@ -652,9 +649,9 @@ function readCachedOfficialRelease(key: string): CachedOfficialRelease | undefin
 function writeCachedOfficialRelease(key: string, release: OfficialRegistryRelease): void {
 	const file = officialCachePath(key);
 	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-	const temporary = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(temporary, `${JSON.stringify({ checkedAt: Date.now(), release }, null, 2)}\n`, { mode: 0o600 });
-	fs.renameSync(temporary, file);
+	withPrivateTempFile(file, `${JSON.stringify({ checkedAt: Date.now(), release }, null, 2)}\n`, (temporary) =>
+		fs.renameSync(temporary, file),
+	);
 }
 
 function officialCachePath(key: string): string {

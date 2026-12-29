@@ -481,6 +481,18 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		} catch {
 			// Recovery is advisory and must never block the session.
 		}
+		let config: ReturnType<typeof loadConfig> | undefined;
+		try {
+			config = loadConfig();
+		} catch {
+			// An invalid config must not block the session.
+		}
+		if (ctx.hasUI && config?.permissions === "yolo") {
+			ctx.ui.notify(
+				"Antigravity permissions are set to yolo: tool calls are approved automatically. Run /antigravity-acp permissions default to turn this off.",
+				"warning",
+			);
+		}
 		syncHelperTools(ctx.model?.provider);
 		modelRegistry = ctx.modelRegistry;
 		runtime.setSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
@@ -492,7 +504,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				return false;
 			}
 		});
-		if (runtime.usesNativeCli || loadConfig().runtimeUpdates !== "notify") return;
+		if (runtime.usesNativeCli || config?.runtimeUpdates !== "notify") return;
 		try {
 			const update = await checkAntigravityAcpUpdate();
 			if (update.approvalPending) {

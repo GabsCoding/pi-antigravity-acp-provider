@@ -9,6 +9,7 @@ import {
 	RUNTIME_MANIFEST_URL,
 } from "../src/acp/runtime-manifest.js";
 import {
+	adoptLegacyCurrentRelease,
 	checkAntigravityAcpUpdate,
 	platformKey,
 	updateAntigravityAcpRuntime,
@@ -185,5 +186,61 @@ describe("explicit updates during signed catalog lag", () => {
 		expect(archiveRequests()).toEqual([asset.archive]);
 		expect(fs.existsSync(path.join(root, "runtime-manifest-cache.json"))).toBe(false);
 		expect(fs.existsSync(path.join(root, "current"))).toBe(false);
+	});
+});
+
+describe.skipIf(process.platform === "win32").each(["file", "symlink"] as const)("runtime metadata with a %s planted at the predictable temporary path", (kind) => {
+	function plant(file: string): () => void {
+		const planted = `${file}.${process.pid}.tmp`;
+		const victim = path.join(home, `victim-${path.basename(file)}`);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(kind === "file" ? planted : victim, "untouched");
+		if (kind === "symlink") fs.symlinkSync(victim, planted);
+		return () => {
+			expect(fs.lstatSync(planted).isSymbolicLink()).toBe(kind === "symlink");
+			expect(fs.readFileSync(planted, "utf8")).toBe("untouched");
+			expect(fs.lstatSync(file).isFile()).toBe(true);
+			expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+			expect(fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith(".tmp"))).toEqual([
+				path.basename(planted),
+			]);
+		};
+	}
+
+	it.each([
+		["runtime-manifest-cache.json", { manifest: JSON.stringify(manifest) }],
+		[`official-registry-${platform}.json`, {
+			release: { version: pendingVersion, entry: { archive: pendingRoot + pendingPackages[platform] } },
+		}],
+	])("caches %s without touching it", async (name, contents) => {
+		const file = path.join(root, name);
+		const expectUntouched = plant(file);
+
+		await checkAntigravityAcpUpdate(true);
+
+		expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ checkedAt: expect.any(Number), ...contents });
+		expectUntouched();
+	});
+
+	it("adopts a legacy install record without touching it", () => {
+		const current = path.join(root, "current");
+		seedRelease(current);
+		const file = path.join(current, "install-integrity.json");
+		const legacy = { version: approved.version, platform, archiveSha256: asset.archiveSha256, installedAt: "2025-01-01T00:00:00.000Z" };
+		fs.writeFileSync(file, JSON.stringify(legacy));
+		const expectUntouched = plant(file);
+
+		adoptLegacyCurrentRelease(root, { version: approved.version, platform, ...asset });
+
+		expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({
+			...legacy,
+			archive: asset.archive,
+			archiveBytes: asset.archiveBytes,
+			binaryName: asset.binaryName,
+			binaryBytes: asset.binaryBytes,
+			harnessName: asset.harnessName,
+			harnessBytes: asset.harnessBytes,
+		});
+		expectUntouched();
 	});
 });

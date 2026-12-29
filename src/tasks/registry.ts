@@ -19,6 +19,7 @@ export type BeginRefusal = { ok: false; reason: "concurrency" | "disposed" };
 
 export type BeginResult = { ok: true; run: BackgroundRun } | BeginRefusal;
 
+/** Cap on `ask_antigravity` runs, foreground and background combined, per extension instance. */
 export const MAX_CONCURRENT = 4;
 
 // Pi can load sibling extensions with fresh module graphs in the same process, so the live id
@@ -49,14 +50,31 @@ function mintId(sequence: number): string {
  */
 export class BackgroundRegistry {
 	private readonly runs = new Map<string, BackgroundRun>();
+	// Foreground and stopped processes can outlive `disposeAll` and `reset`, so neither frees their slots.
+	private foregroundCount = 0;
+	/** Stopped runs whose process has not exited yet; `settle` frees the slot. */
+	private readonly stoppingIds = new Set<string>();
 	private sequence = 0;
 	private disposed = false;
 
 	/** Lets callers refuse a run before spawning anything; `begin` enforces the same rule. */
 	canBegin(): { ok: true } | BeginRefusal {
 		if (this.disposed) return { ok: false, reason: "disposed" };
-		if (this.activeCount() >= MAX_CONCURRENT) return { ok: false, reason: "concurrency" };
+		if (this.inFlightCount() >= MAX_CONCURRENT) return { ok: false, reason: "concurrency" };
 		return { ok: true };
+	}
+
+	/** Takes a slot synchronously; the caller must release it once the run ends or fails to start. */
+	reserveForeground(): { ok: true; release: () => void } | BeginRefusal {
+		const allowed = this.canBegin();
+		if (!allowed.ok) return allowed;
+		this.foregroundCount += 1;
+		return {
+			ok: true,
+			release: () => {
+				this.foregroundCount -= 1;
+			},
+		};
 	}
 
 	begin(input: {
@@ -82,8 +100,9 @@ export class BackgroundRegistry {
 		return { ok: true, run };
 	}
 
-	/** Marks a run settled. Returns false when it was already settled or disposed. */
+	/** Call when the process has exited. Returns false when the run was already settled or disposed. */
 	settle(id: string): boolean {
+		this.stoppingIds.delete(id);
 		const run = this.runs.get(id);
 		if (!run || run.settled) return false;
 		run.settled = true;
@@ -105,6 +124,11 @@ export class BackgroundRegistry {
 		return count;
 	}
 
+	/** Every run sharing the cap: background, foreground, and stopped but not yet exited. */
+	inFlightCount(): number {
+		return this.activeCount() + this.foregroundCount + this.stoppingIds.size;
+	}
+
 	private forget(id: string): void {
 		try {
 			forgetRun(id);
@@ -118,6 +142,7 @@ export class BackgroundRegistry {
 		const run = this.runs.get(id);
 		if (!run || run.settled) return false;
 		run.settled = true;
+		this.stoppingIds.add(id);
 		activeRunIds.delete(id);
 		try {
 			run.handle.kill();
@@ -140,6 +165,7 @@ export class BackgroundRegistry {
 			} catch {
 				// ignore
 			}
+			this.stoppingIds.add(run.id);
 			this.forget(run.id);
 			stopped += 1;
 		}
@@ -159,6 +185,7 @@ export class BackgroundRegistry {
 			} catch {
 				// ignore
 			}
+			this.stoppingIds.add(run.id);
 			this.forget(run.id);
 		}
 		this.disposed = false;

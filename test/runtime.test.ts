@@ -295,8 +295,8 @@ describe("AntigravityRuntime", () => {
 		type Restore = "resumeSession" | "loadSession";
 		type Failure = { error: Error; abort?: boolean };
 
-		/** Saves a session, then continues it on a new runtime whose restore methods fail as given. */
-		async function restoreWith(failures: Partial<Record<Restore, Failure>>) {
+		/** Saves "persisted", then runs a turn as `sessionId` on a new runtime whose restore methods fail as given. */
+		async function restoreWith(failures: Partial<Record<Restore, Failure>>, sessionId = "persisted") {
 			const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-runtime-restore-"));
 			const store = new AcpSessionStore(path.join(directory, "sessions.json"));
 			const calls: string[] = [];
@@ -331,7 +331,7 @@ describe("AntigravityRuntime", () => {
 				const removeSaved = vi.spyOn(store, "remove");
 				messages.push(reply, { role: "user", content: "second", timestamp: 2 });
 				const result = await second.stream(model, { messages }, {
-					sessionId: "persisted", apiKey: "test-key", signal: controller.signal,
+					sessionId, apiKey: "test-key", signal: controller.signal,
 				}).stream.result();
 				return { result, calls, saved, current: store.get("persisted"), removals: removeSaved.mock.calls.length };
 			} finally {
@@ -342,27 +342,47 @@ describe("AntigravityRuntime", () => {
 		}
 
 		const unsupported = { error: new AntigravityAcpError("protocol", "Antigravity ACP error -32601: Method not found") };
-		const terminal: Array<[string, Failure]> = [
-			...(["auth", "quota", "aborted"] as const).map((code): [string, Failure] =>
-				[code, { error: new AntigravityAcpError(code, `restore failed: ${code}`) }]),
-			["an ordinary error after the turn was aborted", { error: new Error("restore failed: closed"), abort: true }],
+		const keptSessionHint = "\nThe saved Antigravity session was kept. Sign in again if needed. If this keeps failing, start a new session with /new.";
+		type Expected = { stopReason: "error" | "aborted"; errorMessage: string; code?: string };
+		const terminal: Array<[string, Failure, Expected]> = [
+			["auth", { error: new AntigravityAcpError("auth", "restore failed: auth") },
+				{ stopReason: "error", errorMessage: `restore failed: auth${keptSessionHint}`, code: "auth" }],
+			["quota", { error: new AntigravityAcpError("quota", "restore failed: quota") },
+				{ stopReason: "error", errorMessage: "restore failed: quota", code: "quota" }],
+			["aborted", { error: new AntigravityAcpError("aborted", "restore failed: aborted") },
+				{ stopReason: "aborted", errorMessage: "restore failed: aborted", code: "aborted" }],
+			["an ordinary error after the turn was aborted", { error: new Error("restore failed: closed"), abort: true },
+				{ stopReason: "aborted", errorMessage: "restore failed: closed" }],
+			["an auth error after the turn was aborted", { error: new AntigravityAcpError("auth", "restore failed: auth"), abort: true },
+				{ stopReason: "aborted", errorMessage: "restore failed: auth", code: "auth" }],
 		];
 
-		it.each(terminal)("propagates a resume failure without replacing the session: %s", async (_name, failure) => {
+		it.each(terminal)("propagates a resume failure without replacing the session: %s", async (_name, failure, expected) => {
 			const { result, calls, saved, current, removals } = await restoreWith({ resumeSession: failure });
 			expect(calls).toEqual(["resumeSession"]);
-			expect(result.stopReason).toMatch(/^(?:error|aborted)$/u);
-			expect(result.errorMessage).toContain(failure.error.message);
+			expect(result.stopReason).toBe(expected.stopReason);
+			expect(result.errorMessage).toBe(expected.errorMessage);
+			expect(result.diagnostics?.[0]?.error?.code).toBe(expected.code);
 			expect(removals).toBe(0);
 			expect(current).toEqual(saved);
 		});
 
-		it.each(terminal)("propagates a load failure without replacing the session: %s", async (_name, failure) => {
+		it.each(terminal)("propagates a load failure without replacing the session: %s", async (_name, failure, expected) => {
 			const { result, calls, saved, current, removals } = await restoreWith({ resumeSession: unsupported, loadSession: failure });
 			expect(calls).toEqual(["resumeSession", "loadSession"]);
-			expect(result.stopReason).toMatch(/^(?:error|aborted)$/u);
-			expect(result.errorMessage).toContain(failure.error.message);
+			expect(result.stopReason).toBe(expected.stopReason);
+			expect(result.errorMessage).toBe(expected.errorMessage);
+			expect(result.diagnostics?.[0]?.error?.code).toBe(expected.code);
 			expect(removals).toBe(0);
+			expect(current).toEqual(saved);
+		});
+
+		// Pi's /new assigns a new session ID, which is what the auth hint relies on.
+		it("does not restore the saved session under a new Pi session ID", async () => {
+			const auth = { error: new AntigravityAcpError("auth", "restore failed: auth") };
+			const { result, calls, saved, current } = await restoreWith({ resumeSession: auth, loadSession: auth }, "fresh");
+			expect(calls).toEqual(["newSession"]);
+			expect(result.stopReason).toBe("stop");
 			expect(current).toEqual(saved);
 		});
 

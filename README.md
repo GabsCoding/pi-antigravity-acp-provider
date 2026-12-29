@@ -154,7 +154,7 @@ Native RDD/4R review tools (`gentle_review`, `gentle_review_capture`, `gentle_re
 
 > **Permission default:** `permissions` defaults to `"default"`, which asks before sensitive operations. `"yolo"` allows Antigravity-native commands and edits without confirmation and requires an explicit opt-in through `/antigravity-acp permissions yolo` or `config.json`. An invalid value or corrupt config fails closed to `"default"`. `full-delegation` automatically suppresses `--dangerously-skip-permissions`.
 >
-> **Upgrading:** earlier versions defaulted to `"yolo"` and could save it to `config.json`. A saved value is kept; run `/antigravity-acp permissions default` to reset it. Automatic migration from another Pi profile (`~/.pi/agent`) or the legacy `gemini-acp-provider` directory never inherits `"yolo"`: it is downgraded to `"default"`, so `"yolo"` always requires explicit opt-in on the target profile.
+> **Upgrading:** earlier versions defaulted to `"yolo"` and could save it to `config.json`. A saved value is kept, and each interactive session start shows a warning while it is `"yolo"`; run `/antigravity-acp permissions default` to reset it. Automatic migration from another Pi profile (`~/.pi/agent`) or the legacy `gemini-acp-provider` directory never inherits `"yolo"`: it is downgraded to `"default"`, so `"yolo"` always requires explicit opt-in on the target profile.
 
 ## Commands
 
@@ -303,7 +303,7 @@ The official ACP server stores each Pi profile's Google token under `$PI_CODING_
 
 ## Background delegation and artifacts
 
-The provider exposes `ask_antigravity`, a tool the model can call to delegate a prompt to Antigravity's headless CLI. With `background: true` the call returns a `bg_<id>` run id immediately; when the run settles its answer is delivered back into the session as an untrusted message that starts a turn. Up to four runs are in flight at once, and a fifth is refused with a message telling the model to stop one or run without `background`. Escape does not kill a background run; only an explicit stop does.
+The provider exposes `ask_antigravity`, a tool the model can call to delegate a prompt to Antigravity's headless CLI. With `background: true` the call returns a `bg_<id>` run id immediately; when the run settles its answer is delivered back into the session as an untrusted message that starts a turn. Foreground and background runs share a cap of four per extension instance; a fifth is refused, never queued. A stopped run keeps its slot until its process exits. The cap covers `ask_antigravity` only: provider sessions, including those of Pi subagents, have no global cap. Escape does not kill a background run; only an explicit stop does.
 
 | Parameter | Effect |
 | --- | --- |
@@ -368,7 +368,7 @@ Managed runtime installs default to `automatic` updates; see [Runtime Updates](d
 
 ## Terms of Service & Disclaimer (Section 6)
 
-This provider is intended for personal use with the unmodified official `agy` CLI or official standalone ACP runtime and official login. It supports official ACP/MCP usage, rules, and `settings.json` customization. It does not extract OAuth tokens, call private endpoints, act as an OpenAI-compatible or raw model proxy, use `enabledTools: []` to repurpose Antigravity as a raw model backend, or support account sharing or reselling. `auto` and `organic` are the recommended everyday defaults; use `full-delegation` only when coordinator isolation is needed, understanding that Pi still directs orchestration.
+This provider is intended for personal use with the unmodified official `agy` CLI or official standalone ACP runtime and official login. It supports official ACP/MCP usage, rules, and `settings.json` customization. It does not extract OAuth tokens, call private endpoints, act as an OpenAI-compatible or raw model proxy, use `enabledTools: []` to repurpose Antigravity as a raw model backend, or support account sharing or reselling. Google has not endorsed or approved this extension, and using the official ACP interface is not by itself proof of compliance. The recommended use is `organic` with `permissions: "default"` and a person present; `full-delegation`, which `auto` can select, and heavy unattended automation are a gray area under Clause 6.
 
 **Read [Terms of Service Compliance](docs/TOS-COMPLIANCE.md)** for the full audit and residual risks, and [Operating Modes and Antigravity Terms](docs/OPERATING-MODES-AND-TOS.md) for mode behavior and the Section 6 notice. This summary is not legal advice; review the [Google Antigravity Additional Terms](https://antigravity.google/terms/) and re-check them when `agy` or the operating mode changes.
 

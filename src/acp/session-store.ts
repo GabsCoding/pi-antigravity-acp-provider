@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { resolvePiAgentDir } from "../config.js";
+import { withPrivateTempFile } from "../private-temp-file.js";
 import { withStoreLock } from "./store-lock.js";
 
 export interface SavedSessionRecord {
@@ -66,9 +67,7 @@ export class AcpSessionStore {
 			return;
 		}
 		fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-		const temporary = `${this.file}.${process.pid}.tmp`;
-		fs.writeFileSync(temporary, `${JSON.stringify(records, null, 2)}\n`, { mode: 0o600 });
-		fs.renameSync(temporary, this.file);
+		withPrivateTempFile(this.file, `${JSON.stringify(records, null, 2)}\n`, (temporary) => fs.renameSync(temporary, this.file));
 	}
 }
 

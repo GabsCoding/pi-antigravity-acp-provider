@@ -1,8 +1,8 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MAX_CONTEXT_WINDOW, MAX_OUTPUT_TOKENS } from "./models.js";
+import { withPrivateTempFile } from "./private-temp-file.js";
 
 export type PermissionMode = "default" | "auto_edit" | "yolo";
 export type RuntimeUpdateMode = "automatic" | "notify" | "manual";
@@ -221,9 +221,7 @@ function writeConfig(config: AntigravityAcpConfig, file: string): void {
 	assertExistingConfigWritable(file);
 	const directory = path.dirname(file);
 	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-	const temporary = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-	fs.renameSync(temporary, file);
+	withPrivateTempFile(file, `${JSON.stringify(config, null, 2)}\n`, (temporary) => fs.renameSync(temporary, file));
 }
 
 function migrateConfig(targetFile = resolveConfigPath()): void {
@@ -248,19 +246,17 @@ function migrateConfigFile(source: string, destination: string): void {
 	if (state.status !== "ok") return;
 	const config = state.value.permissions === "yolo" ? { ...state.value, permissions: "default" } : state.value;
 	const contents = `${JSON.stringify(config, null, 2)}\n`;
-	const temporary = `${destination}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
 	try {
 		fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
-		fs.writeFileSync(temporary, contents, { mode: 0o600, flag: "wx" });
-		try {
-			// Unlike a rename, a link fails if another process created the destination meanwhile.
-			fs.linkSync(temporary, destination);
-		} catch (error) {
-			if (!isHardLinkUnsupportedError(error)) throw error;
-			fs.writeFileSync(destination, contents, { mode: 0o600, flag: "wx" });
-		} finally {
-			fs.rmSync(temporary, { force: true });
-		}
+		withPrivateTempFile(destination, contents, (temporary) => {
+			try {
+				// Unlike a rename, a link fails if another process created the destination meanwhile.
+				fs.linkSync(temporary, destination);
+			} catch (error) {
+				if (!isHardLinkUnsupportedError(error)) throw error;
+				fs.writeFileSync(destination, contents, { mode: 0o600, flag: "wx" });
+			}
+		});
 	} catch {
 		// Migration is best-effort; defaults remain available.
 	}

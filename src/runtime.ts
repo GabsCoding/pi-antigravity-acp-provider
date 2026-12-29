@@ -1313,7 +1313,7 @@ export class AntigravityRuntime {
 						session = { sessionId: saved.acpSessionId, ...resumed };
 						restored = true;
 					} catch (error) {
-						if (endsSessionRestore(error, signal)) throw error;
+						if (endsSessionRestore(error, signal)) throw explainKeptSession(error, signal);
 						// Some Antigravity builds advertise the draft method before implementing it.
 					}
 				}
@@ -1323,7 +1323,7 @@ export class AntigravityRuntime {
 						session = { sessionId: saved.acpSessionId, ...loaded };
 						restored = true;
 					} catch (error) {
-						if (endsSessionRestore(error, signal)) throw error;
+						if (endsSessionRestore(error, signal)) throw explainKeptSession(error, signal);
 						this.removeSavedSession(saved.piSessionId);
 					}
 				}
@@ -2086,10 +2086,25 @@ function isConnectionDead(connection: AntigravityAcpConnection): boolean {
 	return connection.closed === true || !connection.process.alive;
 }
 
-/** Whether a failed restore says nothing about the saved session, so it must be kept and not replaced. */
+/**
+ * Whether callers must stop the restore and rethrow. Auth, quota and cancellation failures do not show
+ * that the saved session is unusable, so it is kept and not replaced.
+ */
 function endsSessionRestore(error: unknown, signal: AbortSignal | undefined): boolean {
 	return signal?.aborted === true || (error instanceof AntigravityAcpError &&
 		(error.code === "auth" || error.code === "quota" || error.code === "aborted"));
+}
+
+/** Tells the user how to leave a saved session whose restore keeps failing auth; other errors pass through. */
+function explainKeptSession<T>(error: T, signal: AbortSignal | undefined): T | AntigravityAcpError {
+	if (signal?.aborted || !(error instanceof AntigravityAcpError) || error.code !== "auth") return error;
+	// Pi's /new assigns a new session ID, and saved sessions are looked up by that ID.
+	// The hint starts on its own line because redaction can drop the rest of a line.
+	return new AntigravityAcpError(
+		"auth",
+		`${error.message}\nThe saved Antigravity session was kept. Sign in again if needed. If this keeps failing, start a new session with /new.`,
+		{ cause: error, ...(error.details ? { details: error.details } : {}) },
+	);
 }
 
 function isAbort(error: unknown): boolean {

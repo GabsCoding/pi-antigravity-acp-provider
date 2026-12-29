@@ -28,8 +28,12 @@ export function renderRuns(): string {
 			]
 		: [];
 	const runs = backgroundRuns.list().filter((run) => !run.settled);
+	const inFlight = backgroundRuns.inFlightCount();
+	const shared = inFlight > runs.length
+		? `${inFlight}/${MAX_CONCURRENT} slots in use, counting foreground and stopping runs`
+		: undefined;
 	if (runs.length === 0) {
-		return [`No background runs. Capacity ${MAX_CONCURRENT}.`, ...tail].join("\n");
+		return [`No background runs. ${shared ?? `Capacity ${MAX_CONCURRENT}`}.`, ...tail].join("\n");
 	}
 	const lines = runs.map((run) => {
 		const seconds = Math.max(0, Math.round((Date.now() - run.startedMs) / 1000));
@@ -37,7 +41,7 @@ export function renderRuns(): string {
 		const prompt = run.prompt.length > 60 ? `${run.prompt.slice(0, 60)}…` : run.prompt;
 		return `• ${run.id} (${seconds}s)${model} — ${prompt}`;
 	});
-	return [`Background runs (${runs.length}/${MAX_CONCURRENT}):`, ...lines, ...tail].join("\n");
+	return [`Background runs (${runs.length}${shared ? `; ${shared}` : `/${MAX_CONCURRENT}`}):`, ...lines, ...tail].join("\n");
 }
 
 /** Stops one background run, or all of them when no id is given. */

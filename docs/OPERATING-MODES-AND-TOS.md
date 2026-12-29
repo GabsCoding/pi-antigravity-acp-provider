@@ -81,7 +81,7 @@ Or set it in `config.json`:
 
 A missing or invalid `permissions` value resolves to `"default"`. An unreadable or corrupt config file also resolves to `"default"`, and additionally enables `readonly` and `full-delegation`.
 
-Earlier versions defaulted to `"yolo"` and could write it to `config.json` when any setting was saved. A saved value is kept after upgrading; run `/antigravity-acp permissions default` to reset it. Automatic migration from another Pi profile (`~/.pi/agent`) or the legacy `gemini-acp-provider` directory never inherits `"yolo"`: it is downgraded to `"default"`, so `"yolo"` always requires explicit opt-in on the target profile.
+Earlier versions defaulted to `"yolo"` and could write it to `config.json` when any setting was saved. A saved value is kept after upgrading, and each interactive session start shows a warning while it is `"yolo"`; run `/antigravity-acp permissions default` to reset it. Automatic migration from another Pi profile (`~/.pi/agent`) or the legacy `gemini-acp-provider` directory never inherits `"yolo"`: it is downgraded to `"default"`, so `"yolo"` always requires explicit opt-in on the target profile.
 
 Available modes:
 
@@ -136,7 +136,7 @@ When the system instructions plus the current Pi user request exceed the `180,00
 
 ## Google Antigravity Additional Terms (Section 6) — Transparent Notice
 
-This section is a plain-language notice, not legal advice. [docs/TOS-COMPLIANCE.md](./TOS-COMPLIANCE.md) has the detailed audit. Review the official [Google Antigravity Additional Terms](https://antigravity.google/terms/); Google owns the final interpretation.
+This section is a plain-language notice, not legal advice. Google has not endorsed or approved this extension, and using the official ACP interface is not by itself proof of compliance. [docs/TOS-COMPLIANCE.md](./TOS-COMPLIANCE.md) has the detailed audit. Review the official [Google Antigravity Additional Terms](https://antigravity.google/terms/); Google owns the final interpretation.
 
 ### Intended and supported use
 
@@ -158,7 +158,8 @@ Keep Antigravity in its own agent role with its own tools. Do not use `enabledTo
 
 ### Recommended everyday configuration
 
-- **`auto` or `organic`** are the recommended everyday defaults for personal use. They run the unmodified `agy` harness with its native agent role and tools while the host coordinates work; `auto` follows the active Gentle Shell profile each turn.
-- Reserve **`full-delegation`** for cases that require strict coordinator write and command isolation through official `settings.json` and MCP mechanisms. Because the host strongly directs orchestration in this mode, some residual interpretation risk under Clause 6(b) remains; evaluate it for your use case.
+- **`organic` with `permissions: "default"` and a person present** is the recommended use. It runs the unmodified `agy` harness with its native agent role and tools while the host coordinates work. `auto` follows the active Gentle Shell profile each turn, so it can also select `full-delegation`.
+- Reserve **`full-delegation`** for cases that require strict coordinator write and command isolation through official `settings.json` and MCP mechanisms. Because the host strongly directs orchestration in this mode, it is a gray area under Clause 6(b); evaluate it for your use case.
+- Heavy unattended automation is also a gray area under Clause 6, in any mode.
 - Keep `agy` updated and unmodified, authenticate only through the official CLI login flow, use personal accounts only, and never expose Antigravity as a raw or OpenAI-compatible proxy.
 - Re-check the official terms and your operating mode whenever `agy` is updated or the orchestration setup changes.
